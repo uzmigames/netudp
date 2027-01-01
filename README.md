@@ -21,7 +21,7 @@
 - **Encryption** — On by default (`NETUDP_CRYPTO_AUTO = 0`): AES-256-GCM when server and client both have it (today Windows with AES-NI), else XChaCha20-Poly1305. The server chooses with `crypto_mode`; XOR obfuscation and plaintext (`NETUDP_CRYPTO_NONE`) must be asked for. 256-entry replay window. Auto-rekeying at 1GB/1h
 - **Compression** — optional [netc](https://github.com/uzmigames/netc) integration (35-67% bandwidth savings on game packets). Stateful for reliable, stateless for unreliable
 - **Frame coalescing** — multiple messages packed into one UDP packet (up to MTU). 5x fewer syscalls and crypto ops for small messages. Critical for MMORPG workloads
-- **Multi-socket I/O** — SO_REUSEPORT (Linux) with N sockets for kernel-level packet distribution. io_uring backend (Linux 5.7+) for 7M+ PPS
+- **Threaded I/O** — receive, send and connection work on their own threads, over one socket. io_uring backend (Linux 5.7+) for 7M+ PPS
 - **Bandwidth control** — per-connection token bucket + QueuedBits budget + AIMD congestion avoidance
 - **GNS-level stats** — ping, quality, throughput, queue depth, compression ratio, packet loss, fragment tracking per connection/channel
 - **DDoS protection** — 5-severity escalation (None → Low → Medium → High → Critical) with auto-cooloff

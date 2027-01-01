@@ -129,7 +129,7 @@ bool aesgcm_available() {
 
 uint8_t select_cipher(uint8_t mode, bool peer_aes) {
     if (mode == NETUDP_CRYPTO_AUTO || mode == NETUDP_CRYPTO_AES_GCM) {
-        return (peer_aes && g_aesgcm_ready) ? NETUDP_CRYPTO_AES_GCM : NETUDP_CRYPTO_XCHACHA20;
+        return static_cast<uint8_t>((peer_aes && g_aesgcm_ready) ? NETUDP_CRYPTO_AES_GCM : NETUDP_CRYPTO_XCHACHA20);
     }
     return mode;
 }

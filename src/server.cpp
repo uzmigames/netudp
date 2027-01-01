@@ -34,21 +34,6 @@
 #include <vector>
 
 /* ======================================================================
- * IO Worker — one per thread, each owns a socket (SO_REUSEPORT on Linux)
- * ====================================================================== */
-
-struct IOWorker {
-    netudp::Socket socket;
-    uint8_t recv_buf[NETUDP_MAX_PACKET_ON_WIRE] = {};
-    uint8_t send_buf[NETUDP_MAX_PACKET_ON_WIRE] = {};
-    uint8_t batch_storage[netudp::kSocketBatchMax][NETUDP_MAX_PACKET_ON_WIRE] = {};
-    netudp::SocketPacket batch_pkts[netudp::kSocketBatchMax] = {};
-    std::thread thread;
-    std::atomic<bool> running{false};
-    int thread_index = 0;
-};
-
-/* ======================================================================
  * Recv/Send pipeline queues (for PIPELINE threading mode)
  * ====================================================================== */
 
@@ -184,7 +169,6 @@ struct netudp_server {
     void*                    packet_handler_ctx[256] = {};
 
     /* Multi-thread I/O workers (nullptr in single-threaded mode) */
-    IOWorker* io_workers = nullptr;
     int num_io_threads = 1;
     netudp_address_t bind_address = {};
 
@@ -471,46 +455,16 @@ netudp_server_t* netudp_server_create(const char* address,
     if (num_threads > 16) { num_threads = 16; }
     server->num_io_threads = num_threads;
 
-    /* Create primary socket (thread 0) */
-    int sock_flags = 0;
-#ifdef __linux__
-    if (num_threads > 1) { sock_flags = netudp::kSocketFlagReusePort; }
-#endif
+    /* One socket for every thread count: only one thread receives. More sockets on the
+     * same port would take packets that nobody reads (Linux) or fail to bind (macOS). */
     if (netudp::socket_create(&server->socket, &bind_addr,
-                               4 * 1024 * 1024, 4 * 1024 * 1024, sock_flags) != NETUDP_OK) {
+                               4 * 1024 * 1024, 4 * 1024 * 1024, 0) != NETUDP_OK) {
         delete server;
         return nullptr;
     }
     /* Pin primary socket to CPU 0 for RSS distribution */
     if (num_threads > 1) {
         netudp::socket_set_cpu_affinity(&server->socket, 0);
-    }
-
-    /* Create additional IO worker sockets for multi-threaded mode */
-    if (num_threads > 1) {
-        server->io_workers = new (std::nothrow) IOWorker[static_cast<size_t>(num_threads - 1)];
-        if (server->io_workers == nullptr) {
-            netudp::socket_destroy(&server->socket);
-            delete server;
-            return nullptr;
-        }
-        for (int i = 0; i < num_threads - 1; ++i) {
-            server->io_workers[i].thread_index = i + 1;
-            if (netudp::socket_create(&server->io_workers[i].socket, &bind_addr,
-                                       4 * 1024 * 1024, 4 * 1024 * 1024, sock_flags) != NETUDP_OK) {
-                /* Cleanup already-created worker sockets */
-                for (int j = 0; j < i; ++j) {
-                    netudp::socket_destroy(&server->io_workers[j].socket);
-                }
-                delete[] server->io_workers;
-                server->io_workers = nullptr;
-                netudp::socket_destroy(&server->socket);
-                delete server;
-                return nullptr;
-            }
-            /* Auto CPU affinity: pin worker socket N to CPU N+1 (CPU 0 = primary) */
-            netudp::socket_set_cpu_affinity(&server->io_workers[i].socket, i + 1);
-        }
     }
 
     /* Wire network simulator if a config was provided. */
@@ -769,10 +723,10 @@ int netudp_server_set_thread_affinity(netudp_server_t* server,
 
     /* Worker threads (1..N-1) — set affinity on the worker's thread */
     int worker_idx = thread_index - 1;
-    if (server->io_workers == nullptr || !server->io_workers[worker_idx].running.load()) {
+    if (worker_idx >= static_cast<int>(server->workers.size())) {
         return NETUDP_ERROR_INVALID_PARAM;
     }
-    auto native = server->io_workers[worker_idx].thread.native_handle();
+    auto native = server->workers[static_cast<size_t>(worker_idx)].native_handle();
     if (pthread_setaffinity_np(native, sizeof(cpuset), &cpuset) != 0) {
         return NETUDP_ERROR_SOCKET;
     }
@@ -943,37 +897,6 @@ void netudp_server_update(netudp_server_t* server, double time) {
                 break;
             }
         }
-
-        /* Drain additional IO worker sockets (multi-socket, single-thread mode) */
-        for (int w = 0; w < server->num_io_threads - 1; ++w) {
-            IOWorker& worker = server->io_workers[w];
-            for (;;) {
-                for (int i = 0; i < netudp::kSocketBatchMax; ++i) {
-                    worker.batch_pkts[i].data = worker.batch_storage[i];
-                }
-                int n = netudp::socket_recv_batch(&worker.socket, worker.batch_pkts,
-                                                  netudp::kSocketBatchMax,
-                                                  NETUDP_MAX_PACKET_ON_WIRE);
-                if (n <= 0) { break; }
-                for (int i = 0; i < n; ++i) {
-                    netudp_address_t* from    = &worker.batch_pkts[i].addr;
-                    const void*       pkt_buf = worker.batch_pkts[i].data;
-                    int               pkt_len = worker.batch_pkts[i].len;
-                    if (!server->rate_limiter.allow(from, time)) {
-                        server->ddos.on_bad_packet();
-                        continue;
-                    }
-                    if (server->sim_enabled) {
-                        server->sim.submit(static_cast<const uint8_t*>(pkt_buf),
-                                           pkt_len, from, time);
-                    } else {
-                        server_dispatch_packet(server, from,
-                                               static_cast<const uint8_t*>(pkt_buf), pkt_len);
-                    }
-                }
-                if (n < netudp::kSocketBatchMax) { break; }
-            }
-        }
     }
 
     /* Drain simulator-buffered packets that are now due. */
@@ -1088,15 +1011,6 @@ void netudp_server_destroy(netudp_server_t* server) {
     }
     if (server->running) {
         netudp_server_stop(server);
-    }
-
-    /* Destroy IO worker sockets */
-    if (server->io_workers != nullptr) {
-        for (int i = 0; i < server->num_io_threads - 1; ++i) {
-            netudp::socket_destroy(&server->io_workers[i].socket);
-        }
-        delete[] server->io_workers;
-        server->io_workers = nullptr;
     }
 
     netudp::socket_destroy(&server->socket);

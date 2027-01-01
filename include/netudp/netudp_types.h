@@ -171,7 +171,7 @@ typedef struct netudp_server_config {
     /* Packet pacing (phase 44) */
     int pacing_slices; /**< Divide sends into N sub-tick slices. 0 = burst mode (default). */
 
-    /* Threading (Linux only — SO_REUSEPORT multi-thread I/O) */
+    /* Threading (one socket; 2+ adds receive and send threads, 3+ adds connection workers) */
     int num_io_threads; /**< Number of I/O threads. 0 or 1 = single-threaded (default). */
 
     /* Logging */

@@ -276,7 +276,9 @@ TEST_P(CryptoModeTest, OtherModesAndUnprovenKeysAreRefused) {
         std::vector<std::string>& got = (dir == TO_SERVER) ? at_server : at_client;
         if (netudp::crypto::cipher_has_tag(used)) {
             for (uint8_t other : {NETUDP_CRYPTO_XOR, NETUDP_CRYPTO_AES_GCM, NETUDP_CRYPTO_XCHACHA20, NETUDP_CRYPTO_NONE}) {
-                if (other != used) {
+                /* AES-GCM is built only on Windows, so nobody can seal with it elsewhere. */
+                bool can_seal = other != NETUDP_CRYPTO_AES_GCM || netudp::crypto::aesgcm_available();
+                if (other != used && can_seal) {
                     forge(dir, unreliable_frame(20), other);
                 }
             }
