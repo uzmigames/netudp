@@ -160,6 +160,15 @@ TEST_F(SessionTest, ExpiredTokenIsRefusedAlsoWhenTheGameJustBegan) {
     EXPECT_FALSE(connect());
 }
 
+TEST_F(SessionTest, ClientGoesOnToTheNextServerOfTheToken) {
+    const char* servers[] = {"127.0.0.1:19719", "127.0.0.1:19711"}; /* nobody answers at the first */
+    ASSERT_EQ(netudp_generate_connect_token(2, servers, 300, 1, 7, kProtocol, key, nullptr, token), NETUDP_OK);
+    netudp_client_connect(client, token);
+    for (int i = 0; i < 2 && !connect(); ++i) {
+    }
+    EXPECT_EQ(netudp_client_state(client), 3);
+}
+
 TEST(TokenReplay, RemembersEveryTokenUntilItExpires) {
     netudp::TokenReplayGuard used;
     netudp_address_t first = {};

@@ -193,7 +193,7 @@ void netudp_client_update(netudp_client_t* client, double time) {
                 client->state = netudp::ClientState::REQUEST_TIMED_OUT;
                 return;
             }
-            client->connect_start_time = time;
+            netudp::client_start_request(client);
         }
     }
 
