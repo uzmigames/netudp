@@ -18,7 +18,7 @@
 - **Dual-layer reliability** — piggybacked acks with delay field for continuous RTT. Per-channel message sequencing with RTT-adaptive retransmission
 - **Fragmentation** — transparent split/reassemble for messages up to 288KB. Fragment-level retransmission (only lost fragments, not whole message)
 - **MMORPG replication** — Multicast groups (zone broadcast O(members)), property replication (Unreal-style schema + 64-bit dirty mask + quantization), state overwrite (latest-wins per entity), priority/rate throttling (20Hz close, 2Hz far), packet pacing
-- **Encryption** — Plaintext by default (like WoW/FFXIV). Optional: XOR obfuscation, AES-256-GCM (cached BCrypt, 4.3x faster), XChaCha20-Poly1305. 256-entry replay window. Auto-rekeying at 1GB/1h
+- **Encryption** — On by default (`NETUDP_CRYPTO_AUTO = 0`): AES-256-GCM when server and client both have it (today Windows with AES-NI), else XChaCha20-Poly1305. The server chooses with `crypto_mode`; XOR obfuscation and plaintext (`NETUDP_CRYPTO_NONE`) must be asked for. 256-entry replay window. Auto-rekeying at 1GB/1h
 - **Compression** — optional [netc](https://github.com/uzmigames/netc) integration (35-67% bandwidth savings on game packets). Stateful for reliable, stateless for unreliable
 - **Frame coalescing** — multiple messages packed into one UDP packet (up to MTU). 5x fewer syscalls and crypto ops for small messages. Critical for MMORPG workloads
 - **Multi-socket I/O** — SO_REUSEPORT (Linux) with N sockets for kernel-level packet distribution. io_uring backend (Linux 5.7+) for 7M+ PPS
@@ -199,7 +199,7 @@ netudp_generate_connect_token(
 
 ## Performance
 
-Measured on Ryzen 9 7950X3D, Zig CC (Clang 20), Release build, Windows loopback. Default: no encryption (CRYPTO_NONE). Full reliability stack, frame coalescing, property replication enabled.
+Measured on Ryzen 9 7950X3D, Zig CC (Clang 20), Release build, Windows loopback. Measured before `crypto_mode` was honoured: the library ran its automatic cipher (AES-GCM on Windows) in every mode, so the NONE and XOR columns of the end-to-end tables are not plaintext numbers and need a new run. Full reliability stack, frame coalescing, property replication enabled.
 
 ### Real-World Throughput (game server scenario)
 
@@ -245,7 +245,7 @@ Measured on Ryzen 9 7950X3D, Zig CC (Clang 20), Release build, Windows loopback.
 | AES-256-GCM per-call | 3.71M | 270 ns | +16B MAC tag |
 | XChaCha20 stream | 1.70M | 588 ns | +16B MAC tag |
 
-Default is NONE (like WoW, FFXIV, GW2). XOR adds obfuscation with zero size overhead. AES-GCM/XChaCha20 for high-security scenarios.
+Default is AUTO (AES-GCM or XChaCha20). XOR adds obfuscation with zero size overhead. With XOR and NONE packets can be read and forged: trusted networks only.
 
 ### SIMD Acceleration
 

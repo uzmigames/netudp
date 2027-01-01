@@ -11,6 +11,7 @@
  * or reordered packet never affects the packets after it.
  */
 
+#include "../crypto/aead_dispatch.h"
 #include "../crypto/packet_crypto.h"
 #include <netudp/netudp_config.h>
 #include <cstdint>
@@ -18,7 +19,8 @@
 
 namespace netudp {
 
-static constexpr uint8_t PACKET_PREFIX_ACCEPTED  = 0x12U;
+/** Set in the prefix of a connection request by a client that has AES-GCM. */
+static constexpr uint8_t REQUEST_FLAG_AES_GCM    = 0x10U;
 static constexpr uint8_t PACKET_PREFIX_DATA      = 0x14U;
 static constexpr uint8_t PACKET_PREFIX_KEEPALIVE = 0x15U;
 
@@ -33,7 +35,8 @@ static constexpr int PACKET_NONCE_HEADER_BYTES = 5; /* epoch + counter */
  */
 inline int seal_packet(crypto::KeyEpoch& keys, uint64_t protocol_id, uint8_t prefix, int slot,
                        const uint8_t* pt, int pt_len, double now, uint8_t* out) {
-    if (crypto::should_rekey(keys, now)) {
+    /* Without a tag the peer cannot tell a real key change from a forged one, so there is none. */
+    if (crypto::cipher_has_tag(keys.cipher) && crypto::should_rekey(keys, now)) {
         crypto::prepare_rekey(keys);
         crypto::activate_rekey(keys, now);
     }
@@ -82,11 +85,10 @@ inline int open_packet(crypto::KeyEpoch& keys, uint64_t protocol_id, const uint8
     if (ahead == 0xFFU) {
         return crypto::packet_decrypt_grace(&keys, protocol_id, packet[0], counter, ct, ct_len, pt);
     }
-    if (ahead != 1) {
+    if (ahead != 1 || !crypto::cipher_has_tag(keys.cipher)) {
         return -1;
     }
-    /* The new keys are adopted only if the packet proves that the peer has them.
-     * shortcut: the XOR and NONE ciphers prove nothing, refuse other epochs when they become selectable. */
+    /* The new keys are adopted only if the packet proves that the peer has them. */
     crypto::KeyEpoch next = keys;
     crypto::on_receive_rekey(next, now);
     int pt_len = crypto::packet_decrypt(&next, protocol_id, packet[0], counter, ct, ct_len, pt);

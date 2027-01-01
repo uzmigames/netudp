@@ -36,6 +36,9 @@ struct Relay {
     std::vector<uint8_t> held[2];
     bool bad_line = false; /* lose 20%, reorder 15% and repeat 10% of all packets */
     std::mt19937 random{20261231};
+    bool client_without_aes = false; /* as if the client ran where AES-GCM does not exist */
+    std::string watch;               /* text to look for in the packets */
+    bool watch_seen = false;
 
     void pump() {
         uint8_t buf[2048];
@@ -45,6 +48,12 @@ struct Relay {
             int dir = netudp_address_equal(&from, &server) ? TO_CLIENT : TO_SERVER;
             if (dir == TO_SERVER) {
                 client = from;
+                if (client_without_aes && len == 1078 && (buf[0] & 0x0FU) == 0) {
+                    buf[0] = 0;
+                }
+            }
+            if (!watch.empty() && std::search(buf, buf + len, watch.begin(), watch.end()) != buf + len) {
+                watch_seen = true;
             }
             const netudp_address_t* to = (dir == TO_SERVER) ? &server : &client;
             if (bad_line) {
@@ -89,6 +98,7 @@ protected:
     netudp_server_t* server = nullptr;
     netudp_client_t* client = nullptr;
     Relay relay;
+    uint8_t crypto_mode = 0;
     double time = 1000.0;
     double dt = 0.016;
     int nap_ms = 2;
@@ -113,6 +123,7 @@ protected:
         scfg.protocol_id = kProtocol;
         std::memcpy(scfg.private_key, key, 32);
         scfg.num_channels = 4;
+        scfg.crypto_mode = crypto_mode;
         for (int i = 0; i < 4; ++i) {
             scfg.channels[i].type = kTypes[i];
             scfg.channels[i].max_message_size = NETUDP_MAX_MESSAGE_SIZE;
@@ -186,13 +197,15 @@ protected:
     }
 
     /* A packet with valid keys but a payload that the library would never write. */
-    void forge(Direction dir, const std::vector<uint8_t>& frame) {
+    void forge(Direction dir, const std::vector<uint8_t>& frame, uint8_t cipher = 0, uint32_t epoch = 0) {
         uint8_t addr[20];
         int keys_at = netudp::TOKEN_AFTER_PRIVATE + 8 + netudp::write_address_to_token(&relay.server, addr);
         netudp::crypto::KeyEpoch keys;
         std::memcpy(keys.tx_key, token + keys_at + (dir == TO_SERVER ? 0 : 32), 32);
         keys.epoch_start_time = time;
-        keys.tx_nonce_counter = 100; /* not used yet by the real sender */
+        keys.cipher = cipher;
+        keys.epoch_number = epoch;
+        keys.tx_nonce_counter = 100 + epoch; /* not used yet by the real sender */
 
         std::vector<uint8_t> payload(8, 0); /* ack fields */
         payload.insert(payload.end(), frame.begin(), frame.end());
@@ -232,6 +245,79 @@ protected:
 };
 
 using Texts = std::vector<std::string>;
+
+class CryptoModeTest : public LossyNetworkTest, public ::testing::WithParamInterface<netudp_crypto_mode_t> {
+protected:
+    void SetUp() override {
+        crypto_mode = static_cast<uint8_t>(GetParam());
+        LossyNetworkTest::SetUp();
+    }
+};
+
+TEST_P(CryptoModeTest, ConfiguredModeIsUsed) {
+    relay.watch = "readable text";
+    ASSERT_TRUE(connect());
+    for (int channel : {UNRELIABLE, ORDERED}) {
+        at_server.clear();
+        at_client.clear();
+        send_both(relay.watch, channel);
+        wait_for(1, 60);
+        EXPECT_EQ(at_server, std::vector<std::string>{relay.watch});
+        EXPECT_EQ(at_client, std::vector<std::string>{relay.watch});
+    }
+    EXPECT_EQ(relay.watch_seen, GetParam() == NETUDP_CRYPTO_NONE);
+}
+
+TEST_P(CryptoModeTest, OtherModesAndUnprovenKeysAreRefused) {
+    ASSERT_TRUE(connect());
+    step(5);
+    uint8_t used = netudp::crypto::select_cipher(crypto_mode, true);
+    for (Direction dir : {TO_SERVER, TO_CLIENT}) {
+        std::vector<std::string>& got = (dir == TO_SERVER) ? at_server : at_client;
+        if (netudp::crypto::cipher_has_tag(used)) {
+            for (uint8_t other : {NETUDP_CRYPTO_XOR, NETUDP_CRYPTO_AES_GCM, NETUDP_CRYPTO_XCHACHA20, NETUDP_CRYPTO_NONE}) {
+                if (other != used) {
+                    forge(dir, unreliable_frame(20), other);
+                }
+            }
+        }
+        forge(dir, unreliable_frame(20), used, 1); /* next epoch, but sealed with the keys of this one */
+        EXPECT_TRUE(got.empty());
+        forge(dir, unreliable_frame(20), used);
+        EXPECT_EQ(got.size(), 1U);
+        got.clear();
+    }
+    send_both("still here", ORDERED);
+    wait_for(1, 60);
+    EXPECT_EQ(at_server, std::vector<std::string>{"still here"});
+    EXPECT_EQ(at_client, std::vector<std::string>{"still here"});
+}
+
+TEST_P(CryptoModeTest, PeerWithoutAesStillConnects) {
+    using namespace netudp;
+    relay.client_without_aes = true;
+    relay.watch = "readable text";
+    ASSERT_TRUE(connect());
+    step(5);
+    uint8_t used = crypto::select_cipher(crypto_mode, false);
+    EXPECT_NE(used, NETUDP_CRYPTO_AES_GCM);
+    forge(TO_SERVER, unreliable_frame(20), used);
+    forge(TO_CLIENT, unreliable_frame(20), used);
+    EXPECT_EQ(at_server.size(), 1U);
+    EXPECT_EQ(at_client.size(), 1U);
+}
+
+TEST(CryptoMode, UnknownModeIsRefused) {
+    netudp_init();
+    netudp_server_config_t cfg = {};
+    cfg.crypto_mode = NETUDP_CRYPTO_NONE + 1;
+    EXPECT_EQ(netudp_server_create("127.0.0.1:19712", &cfg, 0.0), nullptr);
+    netudp_term();
+}
+
+INSTANTIATE_TEST_SUITE_P(AllModes, CryptoModeTest,
+                         ::testing::Values(NETUDP_CRYPTO_AUTO, NETUDP_CRYPTO_XOR, NETUDP_CRYPTO_AES_GCM,
+                                           NETUDP_CRYPTO_XCHACHA20, NETUDP_CRYPTO_NONE));
 
 TEST_F(LossyNetworkTest, LostPacketDoesNotStopTheOnesBehindIt) {
     ASSERT_TRUE(connect());

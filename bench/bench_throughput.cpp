@@ -31,7 +31,7 @@ static const uint8_t kThrKey[32] = {
     0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8,
 };
 
-static uint8_t g_crypto_mode = 0; /* 0=AUTO (AES-GCM if AES-NI), 1=AES-GCM, 2=XChaCha20 */
+static uint8_t g_crypto_mode = 0; /* netudp_crypto_mode_t, 0=AUTO */
 
 static BenchResult run_throughput(const BenchConfig& cfg,
                                    int num_clients, int msgs_per_tick,

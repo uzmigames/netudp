@@ -461,6 +461,12 @@ netudp_server_t* netudp_server_create(const char* address,
     }
     server->bind_address = bind_addr;
 
+    if (config->crypto_mode > NETUDP_CRYPTO_NONE) {
+        NLOG_ERROR("[netudp] server_create: unknown crypto_mode %d", static_cast<int>(config->crypto_mode));
+        delete server;
+        return nullptr;
+    }
+
     /* Determine thread count (clamped to 1..16) */
     int num_threads = config->num_io_threads;
     if (num_threads <= 0) { num_threads = 1; }
@@ -1787,6 +1793,8 @@ void server_handle_connection_request(netudp_server* server,
     conn.key_epoch = crypto::KeyEpoch{};
     std::memcpy(conn.key_epoch.tx_key, priv.server_to_client_key, 32);
     std::memcpy(conn.key_epoch.rx_key, priv.client_to_server_key, 32);
+    conn.key_epoch.cipher = crypto::select_cipher(server->config.crypto_mode,
+                                                  (packet[0] & REQUEST_FLAG_AES_GCM) != 0);
     conn.timeout_seconds = priv.timeout_seconds;
 
     /* Init ALL subsystems */
@@ -1812,17 +1820,18 @@ void server_send_accepted(netudp_server* server, int slot) {
     Connection& conn = server->connections[slot];
     double now = server->current_time;
 
-    /* Payload: slot_id(u16) + max_clients(i32) + AckFields(8) = 14 bytes */
-    uint8_t payload[14];
+    /* Payload: slot_id(u16) + max_clients(i32) + AckFields(8) + cipher(1) = 15 bytes */
+    uint8_t payload[15];
     uint16_t sid = static_cast<uint16_t>(slot);
     std::memcpy(payload, &sid, 2);
     int32_t mc = static_cast<int32_t>(server->max_clients);
     std::memcpy(payload + 2, &mc, 4);
     AckFields ack = conn.packet_tracker.build_ack_fields(now);
     write_ack_fields(ack, payload + 6);
+    payload[14] = conn.key_epoch.cipher;
 
     int total = seal_tracked(conn, server->protocol_id, PACKET_PREFIX_ACCEPTED,
-                            PACKET_NO_SLOT, payload, 14, now, server->send_buf);
+                            PACKET_NO_SLOT, payload, 15, now, server->send_buf);
     if (total > 0) {
         server_send_packet(server, &conn.address, conn.cached_sa, conn.cached_sa_len,
                            server->send_buf, total);

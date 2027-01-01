@@ -6,7 +6,7 @@
  * @brief Runtime AEAD algorithm dispatch.
  *
  * Selects between XChaCha20-Poly1305 (default) and AES-256-GCM (opt-in)
- * based on crypto_mode config and runtime AES-NI detection.
+ * based on runtime AES-NI detection, and the cipher chosen for each connection.
  *
  * The function pointers are set once at netudp_init() or server_create()
  * and remain constant for the lifetime of the process.
@@ -42,6 +42,23 @@ bool cpu_has_aesni();
  *              AES_GCM falls back to XChaCha20 if AES-NI is not available.
  */
 void aead_dispatch_init(int mode);
+
+/** True when AES-GCM can be used here: platform, CPU and a successful aesgcm_init(). */
+bool aesgcm_available();
+
+/**
+ * Cipher of one connection, a netudp_crypto_mode_t other than AUTO.
+ * @param mode      crypto_mode of the server
+ * @param peer_aes  The client said that it has AES-GCM
+ */
+uint8_t select_cipher(uint8_t mode, bool peer_aes);
+
+/** False for XOR and NONE, where a decrypted packet proves nothing about its sender. */
+bool cipher_has_tag(uint8_t cipher);
+
+/** Encrypt with the cipher of a connection. NETUDP_CRYPTO_AUTO = the process default above. */
+AeadEncryptFn cipher_encrypt(uint8_t cipher);
+AeadDecryptFn cipher_decrypt(uint8_t cipher);
 
 /** Release cached AES-GCM algorithm handles. Called from netudp_term(). */
 void aead_dispatch_term();

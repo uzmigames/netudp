@@ -1,4 +1,5 @@
 #include "packet_crypto.h"
+#include <netudp/netudp_types.h>
 #include "aead.h"
 #include "aead_dispatch.h"
 #include "vendor/monocypher.h"
@@ -115,6 +116,10 @@ void on_receive_rekey(KeyEpoch& epoch, double current_time) {
     activate_rekey(epoch, current_time);
 }
 
+static uint8_t packet_cipher(const KeyEpoch* epoch, uint8_t prefix_byte) {
+    return prefix_byte == PACKET_PREFIX_ACCEPTED ? static_cast<uint8_t>(NETUDP_CRYPTO_XCHACHA20) : epoch->cipher;
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) — inflated by NLOG macro expansions
 int packet_decrypt_grace(KeyEpoch* epoch, uint64_t protocol_id, uint8_t prefix_byte,
                          uint64_t nonce_counter, const uint8_t* ct, int ct_len,
@@ -133,7 +138,7 @@ int packet_decrypt_grace(KeyEpoch* epoch, uint64_t protocol_id, uint8_t prefix_b
     uint8_t aad[22];
     int aad_len = build_aad(protocol_id, prefix_byte, aad);
 
-    int pt_len = g_aead_decrypt(epoch->old_rx_key, nonce, aad, aad_len,
+    int pt_len = cipher_decrypt(packet_cipher(epoch, prefix_byte))(epoch->old_rx_key, nonce, aad, aad_len,
                               ct, ct_len, pt);
     if (pt_len >= 0) {
         epoch->old_replay.advance(nonce_counter);
@@ -163,7 +168,7 @@ int packet_encrypt(KeyEpoch* epoch, uint64_t protocol_id, uint8_t prefix_byte,
     uint8_t aad[22];
     int aad_len = build_aad(protocol_id, prefix_byte, aad);
 
-    int ct_len = g_aead_encrypt(epoch->tx_key, nonce, aad, aad_len, pt, pt_len, ct);
+    int ct_len = cipher_encrypt(packet_cipher(epoch, prefix_byte))(epoch->tx_key, nonce, aad, aad_len, pt, pt_len, ct);
     if (ct_len < 0) {
         return -1;
     }
@@ -193,7 +198,7 @@ int packet_decrypt(KeyEpoch* epoch, uint64_t protocol_id, uint8_t prefix_byte,
     uint8_t aad[22];
     int aad_len = build_aad(protocol_id, prefix_byte, aad);
 
-    int pt_len = g_aead_decrypt(epoch->rx_key, nonce, aad, aad_len, ct, ct_len, pt);
+    int pt_len = cipher_decrypt(packet_cipher(epoch, prefix_byte))(epoch->rx_key, nonce, aad, aad_len, ct, ct_len, pt);
     if (pt_len < 0) {
         return -1; /* Auth failure */
     }

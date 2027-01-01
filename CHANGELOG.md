@@ -5,16 +5,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- **Encryption is on by default**: `NETUDP_CRYPTO_AUTO` is now 0, so a zero config is encrypted, and `NETUDP_CRYPTO_NONE` is 4. **Breaking**: code that wrote the numbers 0 or 4 must use the names.
+
 ### Fixed
 - **Lost or reordered packets no longer kill the connection**: the receiver guessed the nonce counter, so after one missing packet nothing could be decrypted. Key epoch and counter are now in the packet header: `[prefix(1)][slot_id(2), client to server only][epoch(1)][counter(4)][ciphertext(N)]`. **Wire format change**: client and server must be updated together.
 - **Key change survives loss**: any packet of the new epoch announces it (no more single REKEY packet), the client now follows and starts key changes too, and late packets of the old keys are accepted only once.
 - **Lost connection-accepted answer is sent again** while the client keeps asking. It has its own prefix (`0x12`).
+- **`crypto_mode` is honoured**: it was never read, and Windows (AES-GCM) and Linux (XChaCha20) could not talk to each other. Each connection now has its cipher: the client says in the request if it has AES-GCM (prefix `0x10`), the server chooses, and the accepted answer, always XChaCha20, carries the choice (1 byte more). **Wire format change**. An unknown mode makes `netudp_server_create` fail. XOR and NONE connections never change keys, because nothing proves who asked for it.
 - **Forged message length no longer overflows the receiver**: an authenticated peer could write up to about 170 bytes past a 1200-byte stack buffer of the server or the client. Messages over `NETUDP_MTU`, fragments over the fragment size and fragments of an unknown channel are now refused.
 
 ## [1.3.0] - 2026-04-13
 
 ### Added
-- **CRYPTO_NONE default**: No encryption by default — same as most production MMOs (WoW, FFXIV, GW2). Zero crypto overhead. `NETUDP_CRYPTO_NONE = 0` (zero-init). Options: NONE (0), XOR (1), AES-GCM (2), XChaCha20 (3), AUTO (4).
+- **CRYPTO_NONE default** (replaced after 1.3.0, see Unreleased): No encryption by default — same as most production MMOs (WoW, FFXIV, GW2). Zero crypto overhead. `NETUDP_CRYPTO_NONE = 0` (zero-init). Options: NONE (0), XOR (1), AES-GCM (2), XChaCha20 (3), AUTO (4).
 - **XOR obfuscation mode**: `NETUDP_CRYPTO_XOR` — XOR with 32-byte key from connect token. Zero overhead, no MAC tag, no size change. Prevents casual Wireshark inspection.
 - **Heartbeat / Integrity config**: `heartbeat_interval_ms`, `integrity_interval_ms`, `integrity_timeout_ms`, `integrity_keys` + `integrity_key_count`. 2048-key challenge-response table (ToS-Server-5 pattern). Per-connection `timeout_left`, `integrity_pending`, `integrity_check_index`.
 - **5000-player PvP simulator**: `bench_pvp_sim.cpp` — UzEngine movement params (500 cm/s walk, 60Hz, cm units), zone-based multicast (100 zones), property replication with quantization, PvP combat (melee + skills), respawn. Measures entity updates/s end-to-end.

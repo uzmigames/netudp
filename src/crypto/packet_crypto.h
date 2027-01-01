@@ -17,6 +17,10 @@
 #include <cstring>
 
 namespace netudp {
+
+/** Tells the client which cipher the connection uses, so it is always XChaCha20 itself. */
+static constexpr uint8_t PACKET_PREFIX_ACCEPTED = 0x12U;
+
 namespace crypto {
 
 /* -----------------------------------------------------------------------
@@ -33,6 +37,7 @@ struct KeyEpoch {
     uint8_t  tx_key[32] = {};
     uint8_t  rx_key[32] = {};
     uint8_t  old_rx_key[32] = {};        /* saved rx_key during grace window  */
+    uint8_t  cipher = 0;                 /* netudp_crypto_mode_t, 0 = process default */
     uint64_t tx_nonce_counter = 0;
     uint64_t bytes_transmitted = 0;
     double   epoch_start_time = 0.0;

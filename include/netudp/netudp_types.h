@@ -99,12 +99,13 @@ typedef void (*netudp_packet_handler_fn)(void* ctx, int client_index,
 /* --- Crypto mode --- */
 
 typedef enum {
-    NETUDP_CRYPTO_NONE      = 0, /**< No encryption (default). Fastest. Use for trusted networks or with app-level auth. */
+    NETUDP_CRYPTO_AUTO      = 0, /**< Default, encrypted: AES-256-GCM when server and client both have it, else XChaCha20.
+                                      Same rule on every platform. */
     NETUDP_CRYPTO_XOR       = 1, /**< XOR obfuscation with key from connect token. Zero overhead, no MAC tag.
-                                      Same as most production MMOs. NOT cryptographically secure. */
-    NETUDP_CRYPTO_AES_GCM   = 2, /**< AES-256-GCM (requires AES-NI, ~4x faster with cached BCrypt handles) */
-    NETUDP_CRYPTO_XCHACHA20 = 3, /**< XChaCha20-Poly1305 (nonce-misuse resistant, software fallback) */
-    NETUDP_CRYPTO_AUTO      = 4  /**< Auto-detect: AES-GCM if AES-NI available, else XChaCha20 */
+                                      NOT secure: packets can be read, forged and changed. The key never changes. */
+    NETUDP_CRYPTO_AES_GCM   = 2, /**< AES-256-GCM (Windows with AES-NI). XChaCha20 when server or client does not have it. */
+    NETUDP_CRYPTO_XCHACHA20 = 3, /**< XChaCha20-Poly1305 (nonce-misuse resistant, software) */
+    NETUDP_CRYPTO_NONE      = 4  /**< No encryption, packets can be read and forged. Trusted networks only. */
 } netudp_crypto_mode_t;
 
 /* --- Channel config --- */
@@ -154,7 +155,8 @@ typedef struct netudp_server_config {
     const void* sim_config; /* NetSimConfig*, NULL = disabled */
 
     /* Crypto mode */
-    uint8_t crypto_mode; /**< netudp_crypto_mode_t. Default: NETUDP_CRYPTO_AUTO (AES-GCM if AES-NI, else XChaCha20). */
+    uint8_t crypto_mode; /**< netudp_crypto_mode_t. 0 = NETUDP_CRYPTO_AUTO (encrypted). The server decides for its
+                              clients. Any other value makes netudp_server_create fail. */
 
     /* Heartbeat / Integrity (phase 45) */
     int heartbeat_interval_ms;   /**< Ping interval in ms. 0 = default (5000). */

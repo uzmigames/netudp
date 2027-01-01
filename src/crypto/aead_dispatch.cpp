@@ -20,6 +20,8 @@ namespace netudp::crypto {
 AeadEncryptFn g_aead_encrypt = aead_encrypt;
 AeadDecryptFn g_aead_decrypt = aead_decrypt;
 
+static bool g_aesgcm_ready = false;
+
 bool cpu_has_aesni() {
 #if defined(NETUDP_ARCH_X64) || defined(NETUDP_ARCH_X86)
     int info[4] = {};
@@ -44,6 +46,7 @@ static bool try_select_aesgcm() {
         NLOG_WARN("[netudp] crypto: BCrypt AES-GCM init failed, using XChaCha20");
         return false;
     }
+    g_aesgcm_ready = true;
     g_aead_encrypt = aesgcm_encrypt;
     g_aead_decrypt = aesgcm_decrypt;
     NLOG_INFO("[netudp] crypto: AES-256-GCM selected (BCrypt + AES-NI, cached handles)");
@@ -120,7 +123,43 @@ void aead_dispatch_init(int mode) {
     }
 }
 
+bool aesgcm_available() {
+    return g_aesgcm_ready;
+}
+
+uint8_t select_cipher(uint8_t mode, bool peer_aes) {
+    if (mode == NETUDP_CRYPTO_AUTO || mode == NETUDP_CRYPTO_AES_GCM) {
+        return (peer_aes && g_aesgcm_ready) ? NETUDP_CRYPTO_AES_GCM : NETUDP_CRYPTO_XCHACHA20;
+    }
+    return mode;
+}
+
+bool cipher_has_tag(uint8_t cipher) {
+    return cipher != NETUDP_CRYPTO_XOR && cipher != NETUDP_CRYPTO_NONE;
+}
+
+AeadEncryptFn cipher_encrypt(uint8_t cipher) {
+    switch (cipher) {
+        case NETUDP_CRYPTO_AUTO:    return g_aead_encrypt;
+        case NETUDP_CRYPTO_XOR:     return xor_encrypt;
+        case NETUDP_CRYPTO_AES_GCM: return aesgcm_encrypt;
+        case NETUDP_CRYPTO_NONE:    return none_encrypt;
+        default:                    return aead_encrypt;
+    }
+}
+
+AeadDecryptFn cipher_decrypt(uint8_t cipher) {
+    switch (cipher) {
+        case NETUDP_CRYPTO_AUTO:    return g_aead_decrypt;
+        case NETUDP_CRYPTO_XOR:     return xor_decrypt;
+        case NETUDP_CRYPTO_AES_GCM: return aesgcm_decrypt;
+        case NETUDP_CRYPTO_NONE:    return none_decrypt;
+        default:                    return aead_decrypt;
+    }
+}
+
 void aead_dispatch_term() {
+    g_aesgcm_ready = false;
     aesgcm_term();
     g_aead_encrypt = aead_encrypt;
     g_aead_decrypt = aead_decrypt;

@@ -166,13 +166,13 @@ void netudp_client_update(netudp_client_t* client, double time) {
         if (time - client->last_send_time > 0.1) {
             /*
              * CONNECTION_REQUEST (1078 bytes):
-             *   prefix(1)=0x00 + version(13) + protocol_id(8) + expire_ts(8)
+             *   prefix(1)=0x00, or 0x10 with AES-GCM + version(13) + protocol_id(8) + expire_ts(8)
              *   + nonce(24) + encrypted_private(1024)
              * Note: create_ts (token offset 21, 8 bytes) is NOT sent on wire.
              */
             uint8_t request[1078];
             int rpos = 0;
-            request[rpos++] = 0x00;
+            request[rpos++] = netudp::crypto::aesgcm_available() ? netudp::REQUEST_FLAG_AES_GCM : 0x00;
             std::memcpy(request + rpos, client->connect_token + 0, 13);  /* version */
             rpos += 13;
             std::memcpy(request + rpos, client->connect_token + 13, 8);  /* protocol_id */
@@ -250,14 +250,18 @@ void netudp_client_update(netudp_client_t* client, double time) {
         uint8_t packet_type = prefix & 0x0F;
 
         if (prefix == netudp::PACKET_PREFIX_ACCEPTED && client->state == netudp::ClientState::SENDING_REQUEST) {
-            /* Connection accepted (phase 36: slot_id(u16) + max_clients(i32) + AckFields(8) = 14 bytes) */
+            /* Connection accepted (phase 36: slot_id(u16) + max_clients(i32) + AckFields(8) + cipher(1) = 15 bytes) */
             uint8_t payload[NETUDP_MAX_PACKET_ON_WIRE];
             uint16_t sequence = 0;
             int pt_len = netudp::open_packet(client->conn.key_epoch, client->protocol_id,
                                              client->recv_buf, received, false, time, payload, &sequence);
 
-            if (pt_len >= 14) {
-                /* Phase 36 format: slot_id(u16) + max_clients(i32) + AckFields(8) */
+            uint8_t cipher = pt_len >= 15 ? payload[14] : static_cast<uint8_t>(NETUDP_CRYPTO_AUTO);
+            if (cipher == NETUDP_CRYPTO_AUTO || cipher > NETUDP_CRYPTO_NONE ||
+                (cipher == NETUDP_CRYPTO_AES_GCM && !netudp::crypto::aesgcm_available())) {
+                NLOG_WARN("[netudp] client: accepted answer without a cipher that works here");
+            } else {
+                client->conn.key_epoch.cipher = cipher;
                 uint16_t sid = 0;
                 std::memcpy(&sid, payload, 2);
                 int32_t mc = 0;
