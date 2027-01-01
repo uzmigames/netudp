@@ -11,3 +11,9 @@ set(CMAKE_CXX_COMPILER_ARG1 "c++")
 # Set CMAKE_SYSTEM_NAME in the preset or command line:
 #   -DCMAKE_SYSTEM_NAME=Linux   (cross-compile to Linux)
 #   -DCMAKE_SYSTEM_NAME=Windows (native on Windows)
+
+# Windows has no `ar` on PATH (CMAKE_AR-NOTFOUND): archive through zig too.
+if(CMAKE_HOST_WIN32)
+    set(CMAKE_AR "${CMAKE_CURRENT_LIST_DIR}/zig-ar.cmd" CACHE FILEPATH "" FORCE)
+    set(CMAKE_RANLIB "${CMAKE_CURRENT_LIST_DIR}/zig-ranlib.cmd" CACHE FILEPATH "" FORCE)
+endif()
