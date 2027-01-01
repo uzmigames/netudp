@@ -99,16 +99,13 @@ int socket_create(Socket* out, const netudp_address_t* bind_addr,
         return NETUDP_ERROR_SOCKET;
     }
 
-    /* On Windows SO_REUSEADDR lets a second program bind a port in use and take
-     * its packets; SO_EXCLUSIVEADDRUSE refuses that. */
+    /* A port in use is refused. Windows needs to be asked for that, elsewhere it is
+     * so unless SO_REUSEADDR is set: with it two UDP sockets share the packets. */
 #ifdef NETUDP_PLATFORM_WINDOWS
-    constexpr int kAddressOption = SO_EXCLUSIVEADDRUSE;
-#else
-    constexpr int kAddressOption = SO_REUSEADDR;
+    int exclusive = 1;
+    setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+               reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
 #endif
-    int on = 1;
-    setsockopt(sock, SOL_SOCKET, kAddressOption,
-               reinterpret_cast<const char*>(&on), sizeof(on));
 
     /* SO_REUSEPORT (Linux only — enables kernel-level load balancing across threads) */
 #ifdef __linux__
