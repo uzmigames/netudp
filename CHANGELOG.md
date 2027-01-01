@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - **Lost or reordered packets no longer kill the connection**: the receiver guessed the nonce counter, so after one missing packet nothing could be decrypted. Key epoch and counter are now in the packet header: `[prefix(1)][slot_id(2), client to server only][epoch(1)][counter(4)][ciphertext(N)]`. **Wire format change**: client and server must be updated together.
+- **Server with 3 or more I/O threads**: worker threads built their packets in one shared buffer and pushed them into a queue made for one writer, so most packets were spoiled, and a worker that missed the short pause between two updates made `netudp_server_update` wait forever.
 - **Key change survives loss**: any packet of the new epoch announces it (no more single REKEY packet), the client now follows and starts key changes too, and late packets of the old keys are accepted only once.
 - **Lost connection-accepted answer is sent again** while the client keeps asking. It has its own prefix (`0x12`).
 - **`crypto_mode` is honoured**: it was never read, and Windows (AES-GCM) and Linux (XChaCha20) could not talk to each other. Each connection now has its cipher: the client says in the request if it has AES-GCM (prefix `0x10`), the server chooses, and the accepted answer, always XChaCha20, carries the choice (1 byte more). **Wire format change**. An unknown mode makes `netudp_server_create` fail. XOR and NONE connections never change keys, because nothing proves who asked for it.

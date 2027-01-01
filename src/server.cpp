@@ -104,12 +104,15 @@ struct PipelineRecvQueue {
     }
 };
 
+/** Several producers (update and worker threads), one consumer (send thread). */
 struct PipelineSendQueue {
     QueuedOutPacket ring[kPipelineQueueSize];
     std::atomic<int> head{0};
     std::atomic<int> tail{0};
+    std::mutex push_mutex;
 
     bool push(const netudp_address_t* addr, const uint8_t* data, int len) {
+        std::lock_guard<std::mutex> lock(push_mutex);
         int h = head.load(std::memory_order_relaxed);
         int next = (h + 1) % kPipelineQueueSize;
         if (next == tail.load(std::memory_order_acquire)) {
@@ -138,7 +141,7 @@ struct PipelineSendQueue {
  * ====================================================================== */
 
 struct netudp_server {
-    bool running = false;
+    std::atomic<bool> running{false};
     int  max_clients = 0;
 
     netudp_server_config_t config = {};
@@ -168,7 +171,6 @@ struct netudp_server {
     double last_cleanup_time = 0.0;
 
     uint8_t recv_buf[NETUDP_MAX_PACKET_ON_WIRE] = {};
-    uint8_t send_buf[NETUDP_MAX_PACKET_ON_WIRE] = {};
 
     /* Batch recv storage — kSocketBatchMax slots of MAX_PACKET_ON_WIRE each */
     uint8_t batch_storage[netudp::kSocketBatchMax][NETUDP_MAX_PACKET_ON_WIRE] = {};
@@ -239,7 +241,7 @@ struct netudp_server {
     int num_workers = 1;           /* 1 = single-threaded (default) */
     std::vector<std::thread> workers;
     std::atomic<int> workers_done{0};
-    std::atomic<bool> workers_go{false};
+    std::atomic<uint32_t> workers_tick{0}; /* goes up once per update */
     double worker_time = 0.0;
     double worker_dt = 0.0;
 };
@@ -323,12 +325,14 @@ static void pipeline_send_thread(netudp_server* server) {
 
 /** Worker thread: processes a slice of active connections in parallel. */
 static void connection_worker_fn(netudp_server* server, int worker_id) {
+    uint32_t seen = 0; /* last tick done: a late worker cannot miss one, the update waits for all of them */
     while (server->running) {
-        /* Spin-wait for go signal */
-        while (!server->workers_go.load(std::memory_order_acquire)) {
+        /* Spin-wait for the next tick */
+        while (server->workers_tick.load(std::memory_order_acquire) == seen) {
             if (!server->running) { return; }
             std::this_thread::yield();
         }
+        ++seen;
 
         double time = server->worker_time;
         double dt = server->worker_dt;
@@ -377,12 +381,6 @@ static void connection_worker_fn(netudp_server* server, int worker_id) {
 
         /* Signal done */
         server->workers_done.fetch_add(1, std::memory_order_release);
-
-        /* Wait for main thread to reset go signal */
-        while (server->workers_go.load(std::memory_order_acquire)) {
-            if (!server->running) { return; }
-            std::this_thread::yield();
-        }
     }
 }
 
@@ -609,7 +607,7 @@ void netudp_server_start(netudp_server_t* server, int max_clients) {
     if (server->num_io_threads >= 3) {
         server->num_workers = server->num_io_threads - 1; /* Reserve 1 for pipeline */
         if (server->num_workers > 8) { server->num_workers = 8; }
-        server->workers_go.store(false, std::memory_order_relaxed);
+        server->workers_tick.store(0, std::memory_order_relaxed);
         server->workers_done.store(0, std::memory_order_relaxed);
         for (int w = 0; w < server->num_workers; ++w) {
             server->workers.emplace_back(connection_worker_fn, server, w);
@@ -639,7 +637,6 @@ void netudp_server_stop(netudp_server_t* server) {
 
     /* Stop worker threads */
     if (!server->workers.empty()) {
-        server->workers_go.store(false, std::memory_order_release);
         for (auto& w : server->workers) {
             if (w.joinable()) { w.join(); }
         }
@@ -1011,13 +1008,12 @@ void netudp_server_update(netudp_server_t* server, double time) {
         server->worker_time = time;
         server->worker_dt = dt;
         server->workers_done.store(0, std::memory_order_release);
-        server->workers_go.store(true, std::memory_order_release);
+        server->workers_tick.fetch_add(1, std::memory_order_release);
 
         /* Wait for all workers to finish */
         while (server->workers_done.load(std::memory_order_acquire) < server->num_workers) {
             std::this_thread::yield();
         }
-        server->workers_go.store(false, std::memory_order_release);
     } else {
         /* Single-threaded: process connections inline.
          * Phase 44: pacing divides active connections into N slices.
@@ -1821,6 +1817,7 @@ void server_send_accepted(netudp_server* server, int slot) {
     double now = server->current_time;
 
     /* Payload: slot_id(u16) + max_clients(i32) + AckFields(8) + cipher(1) = 15 bytes */
+    uint8_t out[NETUDP_MAX_PACKET_ON_WIRE];
     uint8_t payload[15];
     uint16_t sid = static_cast<uint16_t>(slot);
     std::memcpy(payload, &sid, 2);
@@ -1831,10 +1828,10 @@ void server_send_accepted(netudp_server* server, int slot) {
     payload[14] = conn.key_epoch.cipher;
 
     int total = seal_tracked(conn, server->protocol_id, PACKET_PREFIX_ACCEPTED,
-                            PACKET_NO_SLOT, payload, 15, now, server->send_buf);
+                            PACKET_NO_SLOT, payload, 15, now, out);
     if (total > 0) {
         server_send_packet(server, &conn.address, conn.cached_sa, conn.cached_sa_len,
-                           server->send_buf, total);
+                           out, total);
         conn.last_send_time = now;
         conn.last_keepalive_time = now;
     }
@@ -1884,7 +1881,8 @@ void server_handle_data_packet(netudp_server* server, int slot,
 void server_send_pending(netudp_server* server, int slot) {
     NETUDP_ZONE("srv::send_pending");
     Connection& conn = server->connections[slot];
-    send_pending_messages(conn, server->protocol_id, PACKET_NO_SLOT, server->current_time, server->send_buf,
+    uint8_t out[NETUDP_MAX_PACKET_ON_WIRE]; /* not in the server: workers run this at the same time */
+    send_pending_messages(conn, server->protocol_id, PACKET_NO_SLOT, server->current_time, out,
         [&](const uint8_t* packet, int len) {
             server_send_packet(server, &conn.address, conn.cached_sa, conn.cached_sa_len, packet, len);
         });
@@ -1900,17 +1898,18 @@ void server_send_keepalive(netudp_server* server, int slot) {
     double now = server->current_time;
 
     /* Keepalive: prefix + encrypted(AckFields only) */
+    uint8_t out[NETUDP_MAX_PACKET_ON_WIRE];
     uint8_t payload[8];
     AckFields ack = conn.packet_tracker.build_ack_fields(now);
     write_ack_fields(ack, payload);
 
     int total = seal_tracked(conn, server->protocol_id, PACKET_PREFIX_KEEPALIVE,
-                            PACKET_NO_SLOT, payload, 8, now, server->send_buf);
+                            PACKET_NO_SLOT, payload, 8, now, out);
     if (total <= 0) {
         return;
     }
 
-    server_send_packet(server, &conn.address, conn.cached_sa, conn.cached_sa_len, server->send_buf, total);
+    server_send_packet(server, &conn.address, conn.cached_sa, conn.cached_sa_len, out, total);
     conn.last_send_time = now;
     conn.last_keepalive_time = now;
 }

@@ -29,6 +29,7 @@ add_executable(netudp_tests
     test_coverage_extra.cpp
     test_handshake.cpp
     test_lossy_network.cpp
+    test_server_threads.cpp
     test_reliability.cpp
     test_channels.cpp
     test_fragment.cpp
