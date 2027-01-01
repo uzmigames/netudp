@@ -188,10 +188,12 @@ struct DDoSState {
 ```
 
 Escalation rules:
-- Low: bad_packets > 100/sec → log warning
-- Medium: bad_packets > 500/sec → reduce processing budget
-- High: bad_packets > 2000/sec → drop non-established packets
-- Critical: bad_packets > 10000/sec → reject all new connections
+- Low: bad_packets > 100/sec
+- Medium: bad_packets > 500/sec
+- High: bad_packets > 2000/sec
+- Critical: bad_packets > 10000/sec
+
+The severity is only reported and refuses nobody (see REQ-10.5).
 
 Auto-cooloff after 30 seconds without escalation trigger.
 

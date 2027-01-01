@@ -6,12 +6,20 @@
  * @brief DDoS severity escalation with auto-cooloff (spec 05 REQ-05.7).
  *
  * 5 levels: None → Low → Medium → High → Critical.
+ * It reports how hard the server is attacked and closes no door: whoever floods would then keep all new
+ * players out. The work for strangers is bounded by RateLimiter and MAX_TOKEN_CHECKS_PER_UPDATE.
  * Escalation based on bad_packets_per_sec. Auto-cooloff after 30s (60s Critical).
  */
 
 #include <cstdint>
 
 namespace netudp {
+
+/**
+ * Most connect tokens that the server decrypts in one update (some microseconds each). Of a larger flood it
+ * checks the first ones to come. An honest client asks 10 times a second, so it gets its turn.
+ */
+static constexpr int MAX_TOKEN_CHECKS_PER_UPDATE = 256;
 
 enum class DDoSSeverity : uint8_t {
     None     = 0,
@@ -67,17 +75,6 @@ public:
                 cooloff_timer_ = 0.0;
             }
         }
-    }
-
-    bool should_process_new_connection() const {
-        return severity_ < DDoSSeverity::Critical;
-    }
-
-    bool should_process_packet(bool is_established) const {
-        if (severity_ >= DDoSSeverity::High && !is_established) {
-            return false;
-        }
-        return true;
     }
 
     DDoSSeverity severity() const { return severity_; }

@@ -11,92 +11,69 @@
 
 #include "../core/hash_map.h"
 #include "../core/address.h"
-#include "../core/log.h"
 #include "../profiling/profiler.h"
 #include <netudp/netudp_types.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 
 namespace netudp {
 
-struct RateBucket {
-    double   tokens;
-    double   last_refill_time;
-    double   last_activity_time;
-};
-
 class RateLimiter {
 public:
-    static constexpr int    RATE       = 60;   /* packets/sec */
-    static constexpr int    BURST      = 10;
-    static constexpr double EXPIRY_SEC = 30.0; /* Evict after 30s inactivity */
+    static constexpr int RATE  = 60;   /* packets/sec */
+    static constexpr int BURST = 10;
+    static constexpr int SETS  = 1024;
+    static constexpr int WAYS  = 4;
 
     /**
      * Check if a packet from this address should be allowed.
      * Returns true if allowed, false if rate-limited (drop silently).
+     *
+     * An address lives in one of the WAYS places of its set. A new one takes the place that was quiet the
+     * longest: a flood from many addresses can push others out, who then begin again with a full burst.
      */
     bool allow(const netudp_address_t* addr, double now) {
         NETUDP_ZONE("ratelimit::allow");
-        AddressKey key = make_key(addr);
-        RateBucket* bucket = buckets_.find(key);
+        const AddressKey key = make_key(addr);
+        Bucket (&set)[WAYS] = buckets_[FNV1aHash::hash(&key, sizeof(key)) % SETS];
 
-        if (bucket == nullptr) {
-            /* New IP — insert with full burst */
-            RateBucket new_bucket;
-            new_bucket.tokens = static_cast<double>(BURST - 1); /* Consume one for this packet */
-            new_bucket.last_refill_time = now;
-            new_bucket.last_activity_time = now;
-            buckets_.insert(key, new_bucket);
-            return true;
-        }
-
-        /* Refill tokens */
-        double elapsed = now - bucket->last_refill_time;
-        if (elapsed > 0.0) {
-            bucket->tokens += RATE * elapsed;
-            if (bucket->tokens > static_cast<double>(BURST)) {
-                bucket->tokens = static_cast<double>(BURST);
+        Bucket* quietest = &set[0];
+        for (Bucket& bucket : set) {
+            if (bucket.used && std::memcmp(&bucket.key, &key, sizeof(key)) == 0) {
+                const double elapsed = (std::max)(now - bucket.last_time, 0.0);
+                bucket.tokens = (std::min)(bucket.tokens + RATE * elapsed, static_cast<double>(BURST));
+                bucket.last_time = now;
+                if (bucket.tokens < 1.0) {
+                    return false;
+                }
+                bucket.tokens -= 1.0;
+                return true;
             }
-            bucket->last_refill_time = now;
-        }
-
-        bucket->last_activity_time = now;
-
-        /* Try consume */
-        if (bucket->tokens >= 1.0) {
-            bucket->tokens -= 1.0;
-            return true;
-        }
-
-        NLOG_WARN("[netudp] ratelimit: packet dropped (rate=%d pps)", RATE);
-        return false; /* Rate limited */
-    }
-
-    /** Remove expired entries (call periodically, e.g., every second). */
-    void cleanup(double now) {
-        /* Iterate and mark expired — can't remove during for_each, so collect keys */
-        AddressKey expired_keys[64];
-        int expired_count = 0;
-
-        buckets_.for_each([&](const AddressKey& key, RateBucket& bucket) -> bool {
-            if (now - bucket.last_activity_time > EXPIRY_SEC && expired_count < 64) {
-                expired_keys[expired_count++] = key;
+            if (quietest->used && (!bucket.used || bucket.last_time < quietest->last_time)) {
+                quietest = &bucket;
             }
-            return true;
-        });
-
-        for (int i = 0; i < expired_count; ++i) {
-            buckets_.remove(expired_keys[i]);
         }
-    }
 
-    int size() const { return buckets_.size(); }
+        quietest->key = key;
+        quietest->tokens = static_cast<double>(BURST - 1); /* Consume one for this packet */
+        quietest->last_time = now;
+        quietest->used = true;
+        return true;
+    }
 
 private:
     /* Compact address key: type(1) + data(16) + port(2) = 19 bytes, padded to 20 */
     struct AddressKey {
         uint8_t bytes[20] = {};
+    };
+
+    struct Bucket {
+        AddressKey key;
+        bool       used = false;
+        double     tokens = 0.0;
+        double     last_time = 0.0;
     };
 
     static AddressKey make_key(const netudp_address_t* addr) {
@@ -108,7 +85,7 @@ private:
         return key;
     }
 
-    FixedHashMap<AddressKey, RateBucket, 4096> buckets_;
+    Bucket buckets_[SETS][WAYS];
 };
 
 } // namespace netudp

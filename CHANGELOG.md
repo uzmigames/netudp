@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **The life of a token is measured by the clock**: the server compared it with the time given to `netudp_server_update`, so a game clock that starts at 0 accepted expired tokens for ever, and one far ahead refused every token.
 - **Congestion control hears of lost packets**: `on_packet_lost` was never called, so the send rate never fell. A packet counts as lost when the acks show one sent 3 or more after it. The loss is now that of the last 64 packets (each ack took one loss out of the count before), the same loss lowers the rate once, and the client looks every 0.1 s as the server does, not in each update.
 - **A token with several servers works**: after the first server did not answer, the client went on to ask the first one, because the socket stayed connected to it.
+- **A flood no longer keeps new players out**: 10 thousand bad packets a second closed the door for everyone for a minute or more. The severity is now only reported. The work for strangers is bounded instead: at most 256 tokens are checked in one update, and the rate limiter replaces the quietest address when it is full, where it let every further address through without a limit. Bad packets no longer write a warning each.
 
 ## [1.3.0] - 2026-04-13
 

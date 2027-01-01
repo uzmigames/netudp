@@ -197,29 +197,6 @@ TEST(DDoS, AutoCooloff) {
     EXPECT_EQ(monitor.severity(), netudp::DDoSSeverity::None);
 }
 
-TEST(DDoS, CriticalBlocksNewConnections) {
-    netudp::DDoSMonitor monitor;
-
-    EXPECT_TRUE(monitor.should_process_new_connection());
-
-    /* Escalate to Critical */
-    for (int i = 0; i < 11000; ++i) { monitor.on_bad_packet(); }
-    monitor.update(1.0);
-
-    EXPECT_FALSE(monitor.should_process_new_connection());
-}
-
-TEST(DDoS, HighDropsNonEstablished) {
-    netudp::DDoSMonitor monitor;
-
-    for (int i = 0; i < 2500; ++i) { monitor.on_bad_packet(); }
-    monitor.update(1.0);
-    EXPECT_EQ(monitor.severity(), netudp::DDoSSeverity::High);
-
-    EXPECT_FALSE(monitor.should_process_packet(false)); /* Non-established: blocked */
-    EXPECT_TRUE(monitor.should_process_packet(true));   /* Established: allowed */
-}
-
 TEST(DDoS, Reset) {
     netudp::DDoSMonitor monitor;
     for (int i = 0; i < 11000; ++i) { monitor.on_bad_packet(); }

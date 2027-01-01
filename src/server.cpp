@@ -145,6 +145,7 @@ struct netudp_server {
     uint64_t challenge_sequence = 0;
 
     netudp::TokenReplayGuard used_tokens;
+    int token_checks_left = 0; /* in this update */
 
     double current_time = 0.0;
     double last_time = 0.0;
@@ -801,10 +802,6 @@ static void server_dispatch_packet(netudp_server* server,
     uint8_t packet_type = prefix & 0x0F;
 
     if (packet_type == 0x00 && len == netudp::CONNECTION_REQUEST_BYTES) {
-        if (!server->ddos.should_process_new_connection()) {
-            NLOG_WARN("[netudp] dispatch: DDoS threshold exceeded, dropping connection request");
-            return;
-        }
         netudp::server_handle_connection_request(server, from, data, len);
     } else if (packet_type >= 0x04 && packet_type <= 0x06) {
         /* Phase 36: O(1) dispatch via slot_id embedded in packet header.
@@ -873,6 +870,7 @@ void netudp_server_update(netudp_server_t* server, double time) {
 
     /* DDoS monitor tick */
     server->ddos.update(dt);
+    server->token_checks_left = netudp::MAX_TOKEN_CHECKS_PER_UPDATE;
 
     /* Receive packets — pipeline mode drains from recv_queue,
      * single-thread mode calls socket_recv_batch directly. */
@@ -1029,9 +1027,8 @@ void netudp_server_update(netudp_server_t* server, double time) {
         }
     }
 
-    /* Rate limiter cleanup */
+    /* Used tokens that ran out */
     if (time - server->last_cleanup_time > 1.0) {
-        server->rate_limiter.cleanup(time);
         server->used_tokens.remove_expired(netudp::token_clock());
         server->last_cleanup_time = time;
     }
@@ -1675,13 +1672,19 @@ void server_handle_connection_request(netudp_server* server,
     const uint8_t* nonce = token_data + 30;
     const uint8_t* encrypted_private = token_data + 54;
 
+    if (server->token_checks_left <= 0) {
+        return; /* an honest client asks again, 10 times a second */
+    }
+    server->token_checks_left--;
+
     uint8_t decrypted[TOKEN_PRIVATE_SIZE];
     int dec_len = crypto::xchacha_decrypt(
         server->config.private_key, nonce, aad, 29,
         encrypted_private, TOKEN_PRIVATE_ENCRYPTED_SIZE, decrypted
     );
     if (dec_len < 0) {
-        NLOG_WARN("[netudp] conn_request: token AEAD decrypt failed (bad key or corrupt token)");
+        server->ddos.on_bad_packet();
+        NLOG_DEBUG("[netudp] conn_request: token AEAD decrypt failed (bad key or corrupt token)");
         return;
     }
 

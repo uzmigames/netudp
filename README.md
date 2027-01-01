@@ -24,7 +24,7 @@
 - **Threaded I/O** — receive, send and connection work on their own threads, over one socket. io_uring backend (Linux 5.7+) for 7M+ PPS
 - **Bandwidth control** — per-connection token bucket + QueuedBits budget + AIMD congestion avoidance
 - **GNS-level stats** — ping, quality, throughput, queue depth, compression ratio, packet loss, fragment tracking per connection/channel
-- **DDoS protection** — 5-severity escalation (None → Low → Medium → High → Critical) with auto-cooloff
+- **DDoS protection** — per-address rate limit and a bound on token checks, so that honest players come in during a flood; 5 severities reported (None → Low → Medium → High → Critical) with auto-cooloff
 - **Packet interfaces** — handler registration, lifecycle callbacks, zero-copy buffer acquire/send
 - **Cross-platform** — Windows, Linux, macOS via CMake + Zig CC. Android, iOS planned
 - **Engine SDKs** — C++ header-only wrapper, Unreal 5 plugin, Unity C# bindings, Godot 4 GDExtension

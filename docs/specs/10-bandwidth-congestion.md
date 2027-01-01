@@ -86,9 +86,13 @@ static constexpr int PRE_CONN_RATE  = 60;   // packets/sec per IP
 static constexpr int PRE_CONN_BURST = 10;   // burst allowance
 ```
 
-Uses `FixedHashMap<AddressHash, TokenBucket, 4096>`. Entries expire after 30 seconds of inactivity.
+Uses 1024 sets of 4 places. A new address takes the place of its set that was quiet the longest, so the table is never full and never stops limiting.
+
+The server SHALL decrypt at most 256 connect tokens in one update (`MAX_TOKEN_CHECKS_PER_UPDATE`). A client asks 10 times a second, so an honest one gets its turn also while others flood.
 
 ### REQ-10.5: DDoS Severity Escalation
+
+The severity is a report for the operator (`ddos_severity` of the server statistics). It SHALL NOT refuse new connections: else whoever sends 10000 bad packets a second keeps all new players out.
 
 ```cpp
 enum class DDoSSeverity : uint8_t { None=0, Low=1, Medium=2, High=3, Critical=4 };
@@ -100,18 +104,16 @@ struct DDoSMonitor {
 
     void on_bad_packet();
     void update(double dt);
-    bool should_process_new_connection() const;
-    bool should_process_packet(bool is_established) const;
 };
 ```
 
-| Severity | Trigger | Action | Cooloff |
-|---|---|---|---|
-| None | default | Normal operation | — |
-| Low | >100 bad/sec | Log warning | 30s |
-| Medium | >500 bad/sec | Reduce processing budget 50% | 30s |
-| High | >2000 bad/sec | Drop all non-established packets | 30s |
-| Critical | >10000 bad/sec | Reject ALL new connections | 60s |
+| Severity | Trigger | Cooloff |
+|---|---|---|
+| None | default | — |
+| Low | >100 bad/sec | 30s |
+| Medium | >500 bad/sec | 30s |
+| High | >2000 bad/sec | 30s |
+| Critical | >10000 bad/sec | 60s |
 
 ## Scenarios
 
