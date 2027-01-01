@@ -16,8 +16,14 @@
 #include <netudp/netudp_types.h>
 #include <netudp/netudp_config.h>
 #include <cstdint>
+#include <ctime>
 
 namespace netudp {
+
+/** Seconds since 1970: the life of a token. The time given to update() is the clock of the game. */
+inline uint64_t token_clock() {
+    return static_cast<uint64_t>(std::time(nullptr));
+}
 
 /* Offsets in public token */
 static constexpr int TOKEN_VERSION_OFFSET      = 0;

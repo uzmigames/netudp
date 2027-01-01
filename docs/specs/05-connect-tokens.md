@@ -88,7 +88,7 @@ Client now CONNECTED.
 1. Packet size != 1086 → ignore
 2. Version mismatch → ignore
 3. Protocol ID mismatch → ignore
-4. Token expired → ignore
+4. Token expired → ignore (compared with the system clock, not with the time given to `netudp_server_update`)
 5. Private token decrypt fails → ignore
 6. Server address not in token → ignore
 7. Client address already connected → ignore

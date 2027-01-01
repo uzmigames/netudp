@@ -315,7 +315,7 @@ int netudp_generate_connect_token(
     pos += 8;
 
     /* create_timestamp (8) */
-    uint64_t create_ts = static_cast<uint64_t>(std::time(nullptr));
+    uint64_t create_ts = netudp::token_clock();
     std::memcpy(connect_token + pos, &create_ts, 8);
     pos += 8;
 

@@ -1032,7 +1032,7 @@ void netudp_server_update(netudp_server_t* server, double time) {
     /* Rate limiter cleanup */
     if (time - server->last_cleanup_time > 1.0) {
         server->rate_limiter.cleanup(time);
-        server->used_tokens.remove_expired(static_cast<uint64_t>(time));
+        server->used_tokens.remove_expired(netudp::token_clock());
         server->last_cleanup_time = time;
     }
 }
@@ -1662,7 +1662,7 @@ void server_handle_connection_request(netudp_server* server,
 
     uint64_t expire_ts = 0;
     std::memcpy(&expire_ts, token_data + 22, 8);
-    uint64_t now_ts = static_cast<uint64_t>(server->current_time);
+    uint64_t now_ts = token_clock();
     if (now_ts >= expire_ts) {
         return;
     }

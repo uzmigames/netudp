@@ -112,6 +112,7 @@ protected:
     double time = 1000.0;
     double dt = 0.016;
     int nap_ms = 2;
+    uint8_t key[32] = {};
     uint8_t token[2048] = {};
     std::vector<std::string> at_server;
     std::vector<std::string> at_client;
@@ -126,7 +127,6 @@ protected:
         ASSERT_EQ(netudp_parse_address("127.0.0.1:19710", &relay.server), NETUDP_OK);
         ASSERT_EQ(netudp::socket_create(&relay.socket, &relay_addr, 1 << 20, 1 << 20), NETUDP_OK);
 
-        uint8_t key[32];
         for (int i = 0; i < 32; ++i) {
             key[i] = static_cast<uint8_t>(i + 1);
         }

@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Each connection has its own keys**: a token used again from the same address started the counters anew with the keys of the token, so nonces came back with the same key, which breaks AES-GCM, and recorded packets of the old connection were accepted. The keys are now derived from the token keys and the random bytes of both sides.
 - **Used tokens are remembered until they expire**: the table had 2048 places, was never emptied and, once full, let any token be used from another address without a word.
 - **A client that leaves tells the server**: `netudp_client_disconnect` sent nothing, so the player stayed in the world until the timeout and could not come back before it. The goodbye goes out 10 times, because nobody confirms it.
+- **The life of a token is measured by the clock**: the server compared it with the time given to `netudp_server_update`, so a game clock that starts at 0 accepted expired tokens for ever, and one far ahead refused every token.
 
 ## [1.3.0] - 2026-04-13
 

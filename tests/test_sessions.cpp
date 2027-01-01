@@ -136,6 +136,30 @@ TEST_F(SessionTest, ServerThatStopsTellsItsClients) {
     EXPECT_EQ(netudp_client_disconnect_reason(client), NETUDP_REASON_SERVER_STOPPED);
 }
 
+TEST_F(SessionTest, TokenLifeIsMeasuredByTheClock) {
+    time = 4.0e9; /* the time of the game is not the clock: it may be far beyond the life of every token */
+    step();
+    netudp_client_connect(client, token);
+    EXPECT_TRUE(connect());
+    netudp_client_disconnect(client);
+    step(3);
+
+    time = 4.0e9 + 10.0;
+    const char* servers[] = {"127.0.0.1:19711"};
+    ASSERT_EQ(netudp_generate_connect_token(1, servers, 1, 10, 7, kProtocol, key, nullptr, token), NETUDP_OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+    netudp_client_connect(client, token);
+    EXPECT_FALSE(connect());
+}
+
+TEST_F(SessionTest, ExpiredTokenIsRefusedAlsoWhenTheGameJustBegan) {
+    const char* servers[] = {"127.0.0.1:19711"};
+    ASSERT_EQ(netudp_generate_connect_token(1, servers, 1, 10, 7, kProtocol, key, nullptr, token), NETUDP_OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+    netudp_client_connect(client, token);
+    EXPECT_FALSE(connect());
+}
+
 TEST(TokenReplay, RemembersEveryTokenUntilItExpires) {
     netudp::TokenReplayGuard used;
     netudp_address_t first = {};
