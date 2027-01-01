@@ -3,6 +3,13 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+- **Lost or reordered packets no longer kill the connection**: the receiver guessed the nonce counter, so after one missing packet nothing could be decrypted. Key epoch and counter are now in the packet header: `[prefix(1)][slot_id(2), client to server only][epoch(1)][counter(4)][ciphertext(N)]`. **Wire format change**: client and server must be updated together.
+- **Key change survives loss**: any packet of the new epoch announces it (no more single REKEY packet), the client now follows and starts key changes too, and late packets of the old keys are accepted only once.
+- **Lost connection-accepted answer is sent again** while the client keeps asking. It has its own prefix (`0x12`).
+
 ## [1.3.0] - 2026-04-13
 
 ### Added

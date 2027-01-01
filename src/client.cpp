@@ -1,6 +1,7 @@
 #include <netudp/netudp.h>
 #include <netudp/netudp_token.h>
 #include "connection/connection.h"
+#include "connection/packet_io.h"
 #include "connection/connect_token.h"
 #include "connection/client_state.h"
 #include "socket/socket.h"
@@ -138,10 +139,9 @@ void netudp_client_connect(netudp_client_t* client, uint8_t connect_token[2048])
     std::memcpy(client->server_to_client_key, connect_token + pos, 32);
 
     /* Setup connection with all subsystems */
+    client->conn.key_epoch = netudp::crypto::KeyEpoch{};
     std::memcpy(client->conn.key_epoch.tx_key, client->client_to_server_key, 32);
     std::memcpy(client->conn.key_epoch.rx_key, client->server_to_client_key, 32);
-    client->conn.key_epoch.tx_nonce_counter = 0;
-    client->conn.key_epoch.replay.reset();
     client->conn.init_subsystems(client->config.channels, client->config.num_channels, client->current_time);
 
     client->current_server_index = 0;
@@ -215,16 +215,11 @@ void netudp_client_update(netudp_client_t* client, double time) {
             netudp::write_ack_fields(ack, payload);
             client->conn.packet_tracker.send_packet(time);
 
-            uint8_t prefix = 0x15;
-            uint8_t ct[64];
-            int ct_len = netudp::crypto::packet_encrypt(
-                &client->conn.key_epoch, client->protocol_id, prefix, payload, 8, ct);
-            if (ct_len > 0) {
-                client->send_buf[0] = prefix;
-                /* Phase 36: embed slot_id after prefix */
-                std::memcpy(client->send_buf + 1, &client->server_slot_id, 2);
-                std::memcpy(client->send_buf + 3, ct, static_cast<size_t>(ct_len));
-                netudp::socket_send_connected(&client->socket, client->send_buf, 3 + ct_len);
+            int total = netudp::seal_packet(
+                client->conn.key_epoch, client->protocol_id, netudp::PACKET_PREFIX_KEEPALIVE,
+                client->server_slot_id, payload, 8, time, client->send_buf);
+            if (total > 0) {
+                netudp::socket_send_connected(&client->socket, client->send_buf, total);
                 client->conn.last_send_time = time;
             }
         }
@@ -255,13 +250,11 @@ void netudp_client_update(netudp_client_t* client, double time) {
         uint8_t prefix = client->recv_buf[0];
         uint8_t packet_type = prefix & 0x0F;
 
-        if (packet_type == 0x05 && client->state == netudp::ClientState::SENDING_REQUEST) {
-            /* KEEPALIVE — connection accepted (phase 36: slot_id(u16) + max_clients(i32) + AckFields(8) = 14 bytes) */
-            int header_len = 1;
-            uint8_t payload[64] = {};
-            int pt_len = netudp::crypto::packet_decrypt(
-                &client->conn.key_epoch, client->protocol_id, prefix,
-                0, client->recv_buf + header_len, received - header_len, payload);
+        if (prefix == netudp::PACKET_PREFIX_ACCEPTED && client->state == netudp::ClientState::SENDING_REQUEST) {
+            /* Connection accepted (phase 36: slot_id(u16) + max_clients(i32) + AckFields(8) = 14 bytes) */
+            uint8_t payload[NETUDP_MAX_PACKET_ON_WIRE];
+            int pt_len = netudp::open_packet(client->conn.key_epoch, client->protocol_id,
+                                             client->recv_buf, received, false, time, payload);
 
             if (pt_len >= 14) {
                 /* Phase 36 format: slot_id(u16) + max_clients(i32) + AckFields(8) */
@@ -442,20 +435,13 @@ void client_send_pending(netudp_client* client) {
         if (needed > remaining && frames_packed > 0) {
             conn.packet_tracker.send_packet(now);
 
-            uint8_t prefix = 0x14;
-            uint8_t ct[NETUDP_MAX_PACKET_ON_WIRE];
-            int ct_len = crypto::packet_encrypt(&conn.key_epoch, client->protocol_id, prefix,
-                                                 payload, payload_pos, ct);
-            if (ct_len < 0) {
+            int total = seal_packet(conn.key_epoch, client->protocol_id, PACKET_PREFIX_DATA,
+                                    client->server_slot_id, payload, payload_pos, now, client->send_buf);
+            if (total < 0) {
                 NLOG_ERROR("[netudp] cli::send_pending: encryption failed");
                 break;
             }
 
-            client->send_buf[0] = prefix;
-            /* Phase 36: embed slot_id after prefix for O(1) server dispatch */
-            std::memcpy(client->send_buf + 1, &client->server_slot_id, 2);
-            std::memcpy(client->send_buf + 3, ct, static_cast<size_t>(ct_len));
-            int total = 3 + ct_len;
             socket_send_connected(&client->socket, client->send_buf, total);
             conn.last_send_time = now;
             conn.stats.on_packet_sent(total);
@@ -501,16 +487,9 @@ void client_send_pending(netudp_client* client) {
     if (frames_packed > 0) {
         conn.packet_tracker.send_packet(now);
 
-        uint8_t prefix = 0x14;
-        uint8_t ct[NETUDP_MAX_PACKET_ON_WIRE];
-        int ct_len = crypto::packet_encrypt(&conn.key_epoch, client->protocol_id, prefix,
-                                             payload, payload_pos, ct);
-        if (ct_len >= 0) {
-            client->send_buf[0] = prefix;
-            /* Phase 36: embed slot_id after prefix for O(1) server dispatch */
-            std::memcpy(client->send_buf + 1, &client->server_slot_id, 2);
-            std::memcpy(client->send_buf + 3, ct, static_cast<size_t>(ct_len));
-            int total = 3 + ct_len;
+        int total = seal_packet(conn.key_epoch, client->protocol_id, PACKET_PREFIX_DATA,
+                                client->server_slot_id, payload, payload_pos, now, client->send_buf);
+        if (total >= 0) {
             socket_send_connected(&client->socket, client->send_buf, total);
             conn.last_send_time = now;
             conn.stats.on_packet_sent(total);
@@ -529,19 +508,9 @@ void client_send_pending(netudp_client* client) {
 void client_handle_data_packet(netudp_client* client, const uint8_t* packet, int packet_len) {
     NETUDP_ZONE("cli::data_packet");
     Connection& conn = client->conn;
-    if (packet_len < 2) {
-        return;
-    }
-
-    uint8_t prefix = packet[0];
-    int header_len = 1;
-
-    uint64_t expected_nonce = conn.key_epoch.replay.most_recent + 1;
-
     uint8_t plaintext[NETUDP_MAX_PACKET_ON_WIRE];
-    int pt_len = crypto::packet_decrypt(
-        &conn.key_epoch, client->protocol_id, prefix,
-        expected_nonce, packet + header_len, packet_len - header_len, plaintext);
+    int pt_len = open_packet(conn.key_epoch, client->protocol_id, packet, packet_len,
+                             false, client->current_time, plaintext);
 
     if (pt_len < 0) {
         conn.stats.decrypt_failures++;

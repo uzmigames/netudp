@@ -60,12 +60,9 @@ bool should_rekey(const KeyEpoch& epoch, double current_time) {
 }
 
 /*
- * Workflow for the REKEY initiator:
+ * Workflow for the rekey initiator, before encrypting a packet:
  *   1. prepare_rekey(epoch) — saves old_rx_key for grace, sets rekey_pending
- *                             Does NOT change tx_key/rx_key yet.
- *   2. packet_encrypt(epoch, ..., PACKET_PREFIX_DATA_REKEY, ...) — encrypts
- *                             with the OLD tx_key (still in epoch.tx_key).
- *   3. activate_rekey(epoch, time) — derives new tx/rx from old, switches,
+ *   2. activate_rekey(epoch, time) — derives new tx/rx from old, switches,
  *                             resets counters, arms grace window.
  */
 
@@ -75,8 +72,6 @@ void prepare_rekey(KeyEpoch& epoch) {
     std::memcpy(epoch.old_rx_key, epoch.rx_key, 32);
     epoch.rekey_pending = true;
     NLOG_DEBUG("[netudp] crypto: rekey prepared (epoch=%u)", epoch.epoch_number);
-    /* tx_key / rx_key are intentionally left unchanged here so the caller
-     * can encrypt the REKEY-flagged packet with the old tx_key.           */
 }
 
 void activate_rekey(KeyEpoch& epoch, double current_time) {
@@ -101,7 +96,8 @@ void activate_rekey(KeyEpoch& epoch, double current_time) {
     epoch.grace_packets_remaining = REKEY_GRACE_PACKETS;
     epoch.rekey_pending = false;
 
-    /* Fresh replay window for new epoch */
+    /* Fresh replay window for new epoch; the old one stays for the grace window */
+    epoch.old_replay = epoch.replay;
     epoch.replay.reset();
 
     NLOG_DEBUG("[netudp] crypto: epoch activated (epoch=%u)", next_epoch);
@@ -127,7 +123,7 @@ int packet_decrypt_grace(KeyEpoch* epoch, uint64_t protocol_id, uint8_t prefix_b
     if (epoch == nullptr || ct == nullptr || pt == nullptr || ct_len < 1) {
         return -1;
     }
-    if (epoch->grace_packets_remaining <= 0) {
+    if (epoch->grace_packets_remaining <= 0 || epoch->old_replay.is_duplicate(nonce_counter)) {
         return -1;
     }
 
@@ -140,6 +136,7 @@ int packet_decrypt_grace(KeyEpoch* epoch, uint64_t protocol_id, uint8_t prefix_b
     int pt_len = g_aead_decrypt(epoch->old_rx_key, nonce, aad, aad_len,
                               ct, ct_len, pt);
     if (pt_len >= 0) {
+        epoch->old_replay.advance(nonce_counter);
         --epoch->grace_packets_remaining;
         NLOG_TRACE("[netudp] crypto: grace decrypt ok (remaining=%d)", epoch->grace_packets_remaining);
         if (epoch->grace_packets_remaining == 0) {

@@ -1,0 +1,259 @@
+/**
+ * @file test_lossy_network.cpp
+ * @brief Real client and server talking through a UDP relay that loses,
+ *        reorders and repeats packets.
+ */
+
+#include <gtest/gtest.h>
+#include <netudp/netudp.h>
+#include <netudp/netudp_token.h>
+#include "../src/socket/socket.h"
+#include "../src/core/address.h"
+#include "../src/connection/packet_io.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+enum Direction { TO_SERVER = 0, TO_CLIENT = 1 };
+
+struct Relay {
+    netudp::Socket socket;
+    netudp_address_t server = {};
+    netudp_address_t client = {};
+    int  drop[2] = {0, 0};            /* how many of the next packets to lose */
+    bool swap_next[2] = {false, false}; /* deliver the next packet after the one behind it */
+    bool repeat_next[2] = {false, false};
+    std::vector<uint8_t> held[2];
+
+    void pump() {
+        uint8_t buf[2048];
+        netudp_address_t from = {};
+        int len = 0;
+        while ((len = netudp::socket_recv(&socket, &from, buf, sizeof(buf))) > 0) {
+            int dir = netudp_address_equal(&from, &server) ? TO_CLIENT : TO_SERVER;
+            if (dir == TO_SERVER) {
+                client = from;
+            }
+            const netudp_address_t* to = (dir == TO_SERVER) ? &server : &client;
+            if (drop[dir] > 0) {
+                drop[dir]--;
+                continue;
+            }
+            if (swap_next[dir]) {
+                swap_next[dir] = false;
+                held[dir].assign(buf, buf + len);
+                continue;
+            }
+            netudp::socket_send(&socket, to, buf, len);
+            if (repeat_next[dir]) {
+                repeat_next[dir] = false;
+                netudp::socket_send(&socket, to, buf, len);
+            }
+            if (!held[dir].empty()) {
+                netudp::socket_send(&socket, to, held[dir].data(), static_cast<int>(held[dir].size()));
+                held[dir].clear();
+            }
+        }
+    }
+};
+
+class LossyNetworkTest : public ::testing::Test {
+protected:
+    static constexpr uint64_t kProtocol = 0x10551055ULL;
+
+    netudp_server_t* server = nullptr;
+    netudp_client_t* client = nullptr;
+    Relay relay;
+    double time = 1000.0;
+    std::vector<std::string> at_server;
+    std::vector<std::string> at_client;
+
+    void SetUp() override {
+        netudp_init();
+
+        netudp_address_t relay_addr = {};
+        ASSERT_EQ(netudp_parse_address("127.0.0.1:19711", &relay_addr), NETUDP_OK);
+        ASSERT_EQ(netudp_parse_address("127.0.0.1:19710", &relay.server), NETUDP_OK);
+        ASSERT_EQ(netudp::socket_create(&relay.socket, &relay_addr, 1 << 20, 1 << 20), NETUDP_OK);
+
+        uint8_t key[32];
+        for (int i = 0; i < 32; ++i) {
+            key[i] = static_cast<uint8_t>(i + 1);
+        }
+
+        netudp_server_config_t scfg = {};
+        scfg.protocol_id = kProtocol;
+        std::memcpy(scfg.private_key, key, 32);
+        scfg.num_channels = 1;
+        scfg.channels[0].type = NETUDP_CHANNEL_UNRELIABLE;
+        server = netudp_server_create("127.0.0.1:19710", &scfg, time);
+        ASSERT_NE(server, nullptr);
+        netudp_server_start(server, 4);
+
+        netudp_client_config_t ccfg = {};
+        ccfg.protocol_id = kProtocol;
+        ccfg.num_channels = 1;
+        ccfg.channels[0].type = NETUDP_CHANNEL_UNRELIABLE;
+        client = netudp_client_create(nullptr, &ccfg, time);
+        ASSERT_NE(client, nullptr);
+
+        uint8_t token[2048] = {};
+        const char* servers[] = {"127.0.0.1:19711"};
+        ASSERT_EQ(netudp_generate_connect_token(1, servers, 300, 10, 7, kProtocol,
+                                                key, nullptr, token), NETUDP_OK);
+        netudp_client_connect(client, token);
+    }
+
+    void TearDown() override {
+        netudp_client_destroy(client);
+        if (server != nullptr) {
+            netudp_server_stop(server);
+            netudp_server_destroy(server);
+        }
+        netudp::socket_destroy(&relay.socket);
+        netudp_term();
+    }
+
+    void step(int count = 1) {
+        for (int i = 0; i < count; ++i) {
+            time += 0.016;
+            netudp_client_update(client, time);
+            netudp_server_update(server, time);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            relay.pump();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            collect();
+        }
+    }
+
+    void collect() {
+        netudp_message_t* msgs[16];
+        int n = netudp_server_receive(server, 0, msgs, 16);
+        for (int i = 0; i < n; ++i) {
+            at_server.emplace_back(static_cast<const char*>(msgs[i]->data), msgs[i]->size);
+            netudp_message_release(msgs[i]);
+        }
+        n = netudp_client_receive(client, msgs, 16);
+        for (int i = 0; i < n; ++i) {
+            at_client.emplace_back(static_cast<const char*>(msgs[i]->data), msgs[i]->size);
+            netudp_message_release(msgs[i]);
+        }
+    }
+
+    bool connect() {
+        for (int i = 0; i < 60 && netudp_client_state(client) != 3; ++i) {
+            step();
+        }
+        return netudp_client_state(client) == 3;
+    }
+
+    /* One message each way, in a packet of its own. */
+    void send_both(const std::string& text) {
+        int size = static_cast<int>(text.size());
+        EXPECT_EQ(netudp_client_send(client, 0, text.data(), size, 0), NETUDP_OK);
+        EXPECT_EQ(netudp_server_send(server, 0, 0, text.data(), size, 0), NETUDP_OK);
+        step();
+    }
+};
+
+using Texts = std::vector<std::string>;
+
+TEST_F(LossyNetworkTest, LostPacketDoesNotStopTheOnesBehindIt) {
+    ASSERT_TRUE(connect());
+    send_both("a");
+    step(2);
+    relay.drop[TO_SERVER] = relay.drop[TO_CLIENT] = 1;
+    send_both("lost");
+    send_both("b");
+    send_both("c");
+    step(3);
+    EXPECT_EQ(at_server, (Texts{"a", "b", "c"}));
+    EXPECT_EQ(at_client, (Texts{"a", "b", "c"}));
+}
+
+TEST_F(LossyNetworkTest, ReorderedPacketsAreAllDelivered) {
+    ASSERT_TRUE(connect());
+    send_both("a");
+    step(2);
+    relay.swap_next[TO_SERVER] = relay.swap_next[TO_CLIENT] = true;
+    send_both("b");
+    send_both("c");
+    send_both("d");
+    step(3);
+    EXPECT_EQ(at_server, (Texts{"a", "c", "b", "d"}));
+    EXPECT_EQ(at_client, (Texts{"a", "c", "b", "d"}));
+}
+
+TEST_F(LossyNetworkTest, RepeatedPacketIsDeliveredOnce) {
+    ASSERT_TRUE(connect());
+    relay.repeat_next[TO_SERVER] = relay.repeat_next[TO_CLIENT] = true;
+    send_both("a");
+    send_both("b");
+    step(3);
+    EXPECT_EQ(at_server, (Texts{"a", "b"}));
+    EXPECT_EQ(at_client, (Texts{"a", "b"}));
+}
+
+TEST_F(LossyNetworkTest, LostAcceptedAnswerIsSentAgain) {
+    relay.drop[TO_CLIENT] = 1;
+    ASSERT_TRUE(connect());
+    send_both("a");
+    step(3);
+    EXPECT_EQ(at_server, (Texts{"a"}));
+    EXPECT_EQ(at_client, (Texts{"a"}));
+}
+
+/* Key change, without network: the first packet of the new keys is the lost one. */
+TEST_F(LossyNetworkTest, KeyChangeSurvivesLossReorderAndRepeat) {
+    using namespace netudp;
+    crypto::KeyEpoch a;
+    crypto::KeyEpoch b;
+    std::memset(a.tx_key, 1, 32);
+    std::memset(a.rx_key, 2, 32);
+    std::memset(b.tx_key, 2, 32);
+    std::memset(b.rx_key, 1, 32);
+
+    const uint8_t text[4] = {'t', 'e', 's', 't'};
+    uint8_t old_packet[64];
+    uint8_t lost[64];
+    uint8_t packet[64];
+    uint8_t out[64];
+
+    int old_len = seal_packet(a, kProtocol, PACKET_PREFIX_DATA, 3, text, 4, 1.0, old_packet);
+    ASSERT_EQ(old_len, 4 + 24);
+
+    a.tx_nonce_counter = crypto::REKEY_NONCE_THRESHOLD;
+    ASSERT_GT(seal_packet(a, kProtocol, PACKET_PREFIX_DATA, 3, text, 4, 1.0, lost), 0);
+    EXPECT_EQ(a.epoch_number, 1U);
+    int len = seal_packet(a, kProtocol, PACKET_PREFIX_DATA, 3, text, 4, 1.0, packet);
+
+    /* A forged packet of the next epoch must not change the keys. */
+    packet[len - 1] ^= 1;
+    EXPECT_LT(open_packet(b, kProtocol, packet, len, true, 1.0, out), 0);
+    EXPECT_EQ(b.epoch_number, 0U);
+    packet[len - 1] ^= 1;
+
+    EXPECT_EQ(open_packet(b, kProtocol, packet, len, true, 1.0, out), 4);
+    EXPECT_EQ(b.epoch_number, 1U);
+    EXPECT_LT(open_packet(b, kProtocol, packet, len, true, 1.0, out), 0);
+
+    /* The late packet of the old keys is taken once. */
+    EXPECT_EQ(open_packet(b, kProtocol, old_packet, old_len, true, 1.0, out), 4);
+    EXPECT_LT(open_packet(b, kProtocol, old_packet, old_len, true, 1.0, out), 0);
+
+    /* And the other direction goes on with the new keys. */
+    len = seal_packet(b, kProtocol, PACKET_PREFIX_DATA, PACKET_NO_SLOT, text, 4, 1.0, packet);
+    EXPECT_EQ(open_packet(a, kProtocol, packet, len, false, 1.0, out), 4);
+
+    for (int cut = 0; cut < 9; ++cut) {
+        EXPECT_LT(open_packet(b, kProtocol, old_packet, cut, true, 1.0, out), 0);
+    }
+}
+
+} // namespace

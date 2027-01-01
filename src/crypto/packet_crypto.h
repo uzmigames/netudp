@@ -40,6 +40,7 @@ struct KeyEpoch {
     int      grace_packets_remaining = 0; /* countdown: accept old-key packets */
     bool     rekey_pending = false;       /* set flag on next outgoing packet   */
     ReplayProtection replay;
+    ReplayProtection old_replay;          /* window of old_rx_key during grace  */
 };
 
 /** Build a 24-byte nonce from a 64-bit counter (little-endian, zero-padded).
@@ -67,30 +68,28 @@ inline int build_aad(uint64_t protocol_id, uint8_t prefix_byte, uint8_t aad[22])
 bool should_rekey(const KeyEpoch& epoch, double current_time);
 
 /**
- * Prepare rekey: compute new keys into pending storage and set rekey_pending.
- * Call this when should_rekey() returns true.  The sender will emit the
- * REKEY-flagged packet (encrypted with old tx_key), then call activate_rekey().
- * Increments epoch_number and saves old_rx_key for the grace window.
+ * Prepare rekey: save old_rx_key for the grace window and set rekey_pending.
+ * Call this when should_rekey() returns true, then activate_rekey().
  */
 void prepare_rekey(KeyEpoch& epoch);
 
 /**
  * Activate rekey: switch to new keys, reset nonce + replay, start grace window.
- * Call AFTER the REKEY-flagged packet has been encrypted (old tx_key still used).
+ * The epoch number in every packet tells the peer (see connection/packet_io.h).
  */
 void activate_rekey(KeyEpoch& epoch, double current_time);
 
 /**
  * Receiver-side rekey: derive new keys using the same formula.
- * Call when a packet with PACKET_PREFIX_DATA_REKEY is received and
- * successfully decrypted.  Saves old_rx_key for the grace window.
+ * Call when a packet of the next epoch arrives; keep the result only if that
+ * packet decrypts.  Saves old_rx_key for the grace window.
  */
 void on_receive_rekey(KeyEpoch& epoch, double current_time);
 
 /**
  * Try to decrypt with old_rx_key (grace window fallback).
  * Returns plaintext length, or -1 on failure.
- * Decrements grace_packets_remaining on success.
+ * Rejects repeated packets. Decrements grace_packets_remaining on success.
  */
 int packet_decrypt_grace(KeyEpoch* epoch, uint64_t protocol_id, uint8_t prefix_byte,
                          uint64_t nonce_counter, const uint8_t* ct, int ct_len,
@@ -114,7 +113,7 @@ int packet_encrypt(KeyEpoch* epoch, uint64_t protocol_id, uint8_t prefix_byte,
  * @param epoch        Key epoch (rx_key + replay)
  * @param protocol_id  Protocol ID for AAD
  * @param prefix_byte  Packet prefix byte for AAD
- * @param nonce_counter The nonce counter from the packet (derived from wire sequence + epoch)
+ * @param nonce_counter The nonce counter from the packet (read from its header)
  * @param ct           Ciphertext (includes 16-byte tag)
  * @param ct_len       Ciphertext length
  * @param pt           Output plaintext (must have capacity ct_len - 16)
