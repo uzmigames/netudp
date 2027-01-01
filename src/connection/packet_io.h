@@ -12,6 +12,7 @@
  */
 
 #include "../crypto/packet_crypto.h"
+#include <netudp/netudp_config.h>
 #include <cstdint>
 #include <cstring>
 
@@ -89,6 +90,17 @@ inline int open_packet(crypto::KeyEpoch& keys, uint64_t protocol_id, const uint8
         keys = next;
     }
     return pt_len;
+}
+
+/**
+ * Read the 2-byte length of a message frame and advance pos past it.
+ * @return  Message length, or -1 when it passes the end of the payload or NETUDP_MTU
+ */
+inline int read_message_len(const uint8_t* pt, int pt_len, int& pos) {
+    uint16_t msg_len = 0;
+    std::memcpy(&msg_len, pt + pos, 2);
+    pos += 2;
+    return (msg_len > NETUDP_MTU || pos + msg_len > pt_len) ? -1 : msg_len;
 }
 
 } // namespace netudp

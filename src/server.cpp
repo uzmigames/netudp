@@ -1887,16 +1887,14 @@ void server_handle_data_packet(netudp_server* server, int slot,
 
         if (frame_type == wire::FRAME_UNRELIABLE_DATA && pos + 3 <= pt_len) {
             uint8_t ch = plaintext[pos++];
-            uint16_t msg_len = 0;
-            std::memcpy(&msg_len, plaintext + pos, 2);
-            pos += 2;
-            if (pos + msg_len > pt_len || ch >= conn.num_channels) {
+            int msg_len = read_message_len(plaintext, pt_len, pos);
+            if (msg_len < 0 || ch >= conn.num_channels) {
                 break;
             }
             conn.stats.messages_received++;
             /* Deliver unreliable message */
             DeliveredMessage dmsg;
-            std::memcpy(dmsg.data, plaintext + pos, msg_len);
+            std::memcpy(dmsg.data, plaintext + pos, static_cast<size_t>(msg_len));
             dmsg.size = msg_len;
             dmsg.channel = ch;
             dmsg.sequence = 0;
@@ -1909,10 +1907,8 @@ void server_handle_data_packet(netudp_server* server, int slot,
             uint16_t msg_seq = 0;
             std::memcpy(&msg_seq, plaintext + pos, 2);
             pos += 2;
-            uint16_t msg_len = 0;
-            std::memcpy(&msg_len, plaintext + pos, 2);
-            pos += 2;
-            if (pos + msg_len > pt_len || ch >= conn.num_channels) {
+            int msg_len = read_message_len(plaintext, pt_len, pos);
+            if (msg_len < 0 || ch >= conn.num_channels) {
                 break;
             }
 
@@ -1956,7 +1952,7 @@ void server_handle_data_packet(netudp_server* server, int slot,
             uint8_t frag_idx = plaintext[pos++];
             uint8_t frag_cnt = plaintext[pos++];
             int frag_len = pt_len - pos; /* Rest is fragment data */
-            if (frag_len <= 0) {
+            if (frag_len <= 0 || ch >= conn.num_channels) {
                 break;
             }
 

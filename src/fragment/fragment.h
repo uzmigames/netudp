@@ -170,7 +170,8 @@ public:
         int max_fragment_payload, double time, int* out_size
     ) {
         NETUDP_ZONE("frag::reassemble");
-        if (fragment_count == 0 || fragment_index >= fragment_count) {
+        if (fragment_count == 0 || fragment_index >= fragment_count ||
+            fragment_len > max_fragment_payload) {
             return nullptr;
         }
 

@@ -544,14 +544,12 @@ void client_handle_data_packet(netudp_client* client, const uint8_t* packet, int
 
         if (frame_type == wire::FRAME_UNRELIABLE_DATA && pos + 3 <= pt_len) {
             uint8_t ch = plaintext[pos++];
-            uint16_t msg_len = 0;
-            std::memcpy(&msg_len, plaintext + pos, 2);
-            pos += 2;
-            if (pos + msg_len > pt_len || ch >= conn.num_channels) {
+            int msg_len = read_message_len(plaintext, pt_len, pos);
+            if (msg_len < 0 || ch >= conn.num_channels) {
                 break;
             }
             DeliveredMessage dmsg;
-            std::memcpy(dmsg.data, plaintext + pos, msg_len);
+            std::memcpy(dmsg.data, plaintext + pos, static_cast<size_t>(msg_len));
             dmsg.size = msg_len;
             dmsg.channel = ch;
             dmsg.valid = true;
@@ -564,10 +562,8 @@ void client_handle_data_packet(netudp_client* client, const uint8_t* packet, int
             uint16_t msg_seq = 0;
             std::memcpy(&msg_seq, plaintext + pos, 2);
             pos += 2;
-            uint16_t msg_len = 0;
-            std::memcpy(&msg_len, plaintext + pos, 2);
-            pos += 2;
-            if (pos + msg_len > pt_len || ch >= conn.num_channels) {
+            int msg_len = read_message_len(plaintext, pt_len, pos);
+            if (msg_len < 0 || ch >= conn.num_channels) {
                 break;
             }
 

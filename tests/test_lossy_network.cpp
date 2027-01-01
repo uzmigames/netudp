@@ -1,7 +1,7 @@
 /**
  * @file test_lossy_network.cpp
  * @brief Real client and server talking through a UDP relay that loses,
- *        reorders and repeats packets.
+ *        reorders, repeats and forges packets.
  */
 
 #include <gtest/gtest.h>
@@ -10,6 +10,8 @@
 #include "../src/socket/socket.h"
 #include "../src/core/address.h"
 #include "../src/connection/packet_io.h"
+#include "../src/connection/connect_token.h"
+#include "../src/wire/frame.h"
 
 #include <chrono>
 #include <cstdio>
@@ -71,6 +73,7 @@ protected:
     netudp_client_t* client = nullptr;
     Relay relay;
     double time = 1000.0;
+    uint8_t token[2048] = {};
     std::vector<std::string> at_server;
     std::vector<std::string> at_client;
 
@@ -103,7 +106,6 @@ protected:
         client = netudp_client_create(nullptr, &ccfg, time);
         ASSERT_NE(client, nullptr);
 
-        uint8_t token[2048] = {};
         const char* servers[] = {"127.0.0.1:19711"};
         ASSERT_EQ(netudp_generate_connect_token(1, servers, 300, 10, 7, kProtocol,
                                                 key, nullptr, token), NETUDP_OK);
@@ -151,6 +153,33 @@ protected:
             step();
         }
         return netudp_client_state(client) == 3;
+    }
+
+    /* A packet with valid keys but a payload that the library would never write. */
+    void forge(Direction dir, const std::vector<uint8_t>& frame) {
+        uint8_t addr[20];
+        int keys_at = netudp::TOKEN_AFTER_PRIVATE + 8 + netudp::write_address_to_token(&relay.server, addr);
+        netudp::crypto::KeyEpoch keys;
+        std::memcpy(keys.tx_key, token + keys_at + (dir == TO_SERVER ? 0 : 32), 32);
+        keys.epoch_start_time = time;
+        keys.tx_nonce_counter = 100; /* not used yet by the real sender */
+
+        std::vector<uint8_t> payload(8, 0); /* ack fields */
+        payload.insert(payload.end(), frame.begin(), frame.end());
+        uint8_t packet[NETUDP_MAX_PACKET_ON_WIRE];
+        int len = netudp::seal_packet(keys, kProtocol, netudp::PACKET_PREFIX_DATA,
+                                      dir == TO_SERVER ? 0 : netudp::PACKET_NO_SLOT,
+                                      payload.data(), static_cast<int>(payload.size()), time, packet);
+        ASSERT_GT(len, 0);
+        netudp::socket_send(&relay.socket, dir == TO_SERVER ? &relay.server : &relay.client, packet, len);
+        step(2);
+    }
+
+    static std::vector<uint8_t> unreliable_frame(int size) {
+        std::vector<uint8_t> frame = {netudp::wire::FRAME_UNRELIABLE_DATA, 0,
+                                      static_cast<uint8_t>(size & 0xFF), static_cast<uint8_t>(size >> 8)};
+        frame.resize(frame.size() + static_cast<size_t>(size), 'x');
+        return frame;
     }
 
     /* One message each way, in a packet of its own. */
@@ -207,6 +236,31 @@ TEST_F(LossyNetworkTest, LostAcceptedAnswerIsSentAgain) {
     step(3);
     EXPECT_EQ(at_server, (Texts{"a"}));
     EXPECT_EQ(at_client, (Texts{"a"}));
+}
+
+TEST_F(LossyNetworkTest, ForgedMessageOverMtuIsRefused) {
+    ASSERT_TRUE(connect());
+    forge(TO_SERVER, unreliable_frame(NETUDP_MTU + 100));
+    forge(TO_CLIENT, unreliable_frame(NETUDP_MTU + 100));
+    send_both("a");
+    step(3);
+    EXPECT_EQ(at_server, (Texts{"a"}));
+    EXPECT_EQ(at_client, (Texts{"a"}));
+}
+
+/* Proves that the forged packets above are refused for their size only. */
+TEST_F(LossyNetworkTest, ForgedMessageOfMtuSizeIsDelivered) {
+    ASSERT_TRUE(connect());
+    forge(TO_SERVER, unreliable_frame(NETUDP_MTU));
+    forge(TO_CLIENT, unreliable_frame(NETUDP_MTU));
+    EXPECT_EQ(at_server, (Texts{std::string(NETUDP_MTU, 'x')}));
+    EXPECT_EQ(at_client, (Texts{std::string(NETUDP_MTU, 'x')}));
+}
+
+TEST_F(LossyNetworkTest, ForgedFragmentOfUnknownChannelIsRefused) {
+    ASSERT_TRUE(connect());
+    forge(TO_SERVER, {netudp::wire::FRAME_FRAGMENT_DATA, 200, 1, 0, 0, 1, 'x'});
+    EXPECT_TRUE(at_server.empty());
 }
 
 /* Key change, without network: the first packet of the new keys is the lost one. */

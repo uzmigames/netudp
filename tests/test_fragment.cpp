@@ -155,6 +155,9 @@ TEST(Fragment, InvalidParams) {
 
     /* fragment_index >= fragment_count */
     EXPECT_EQ(reassembler.on_fragment_received(1, 3, 3, frag, 50, 50, 1.0, &out_size), nullptr);
+
+    /* fragment longer than the payload size: would reach into the next one */
+    EXPECT_EQ(reassembler.on_fragment_received(1, 0, 1, frag, 50, 49, 1.0, &out_size), nullptr);
 }
 
 /* ===== Wire Frame Tests ===== */
