@@ -315,9 +315,13 @@ inline int receive_payload(Connection& conn, uint16_t sequence, const uint8_t* p
 
     AckFields acks = read_ack_fields(pt);
     bool had_ack = conn.packet_tracker.is_acked(acks.ack);
-    int newly_acked = conn.packet_tracker.process_acks(acks);
+    int newly_lost = 0;
+    int newly_acked = conn.packet_tracker.process_acks(acks, &newly_lost);
     for (int i = 0; i < newly_acked; ++i) {
         conn.congestion.on_packet_acked();
+    }
+    for (int i = 0; i < newly_lost; ++i) {
+        conn.congestion.on_packet_lost();
     }
     /* A delay at its limit is unknown: an idle peer acks in its next keepalive, up to a second later. */
     if (!had_ack && conn.packet_tracker.is_acked(acks.ack) && acks.ack_delay_us != 0xFFFFU) {

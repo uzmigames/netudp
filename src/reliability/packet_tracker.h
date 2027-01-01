@@ -28,6 +28,7 @@ struct SentPacketRecord {
     double   send_time;
     uint16_t sequence;
     bool     acked;
+    bool     lost;
     bool     valid;
 };
 
@@ -35,6 +36,9 @@ static constexpr int PACKET_WINDOW_SIZE = 33; /* Matches ack_bits (32 bits) + ac
 
 class alignas(64) PacketTracker {
 public:
+    /* A packet may arrive behind this many later ones before it counts as lost (RFC 9002, 6.1.1). */
+    static constexpr int LOSS_DISTANCE = 3;
+
     /* --- Sending --- */
 
     /** Get next send sequence and record the packet. */
@@ -45,6 +49,7 @@ public:
         sent_[idx].sequence = seq;
         sent_[idx].send_time = time;
         sent_[idx].acked = false;
+        sent_[idx].lost = false;
         sent_[idx].valid = true;
         return seq;
     }
@@ -111,10 +116,16 @@ public:
 
     /* --- Processing received acks --- */
 
-    /** Process ack fields from a received packet. Returns number of newly acked packets. */
-    int process_acks(const AckFields& fields) {
+    /**
+     * Process ack fields from a received packet. Returns number of newly acked packets.
+     * @param newly_lost  If given, gets the number of packets that the acks show as lost: not there
+     *                    while one sent LOSS_DISTANCE or more after it is. Each is told once. Packets
+     *                    older than the ack bits are unknown, not lost.
+     */
+    int process_acks(const AckFields& fields, int* newly_lost = nullptr) {
         NETUDP_ZONE("pkt::process_acks");
         int newly_acked = 0;
+        int lost = 0;
 
         /* The ack field itself */
         if (mark_acked(fields.ack)) {
@@ -128,7 +139,17 @@ public:
                 if (mark_acked(seq)) {
                     ++newly_acked;
                 }
+            } else if (i + 1 >= LOSS_DISTANCE && is_acked(fields.ack)) {
+                SentPacketRecord& record = sent_[static_cast<uint16_t>(fields.ack - i - 1) % PACKET_WINDOW_SIZE];
+                if (record.valid && !record.acked && !record.lost &&
+                    record.sequence == static_cast<uint16_t>(fields.ack - i - 1)) {
+                    record.lost = true;
+                    ++lost;
+                }
             }
+        }
+        if (newly_lost != nullptr) {
+            *newly_lost = lost;
         }
 
         /* Advance oldest_unacked */

@@ -355,7 +355,7 @@ TEST_F(LossyNetworkTest, LargeUnreliableMessagesArriveWholeOrNotAtAll) {
             queue_both(sent.back(), channel);
             step();
         }
-        step(100);
+        step(1700); /* under this loss the send rate falls to its floor of 32 KB/s */
         for (const Texts* got : {&at_server, &at_client}) {
             EXPECT_GT(got->size(), 40U) << "channel " << channel;
             for (const std::string& text : *got) {

@@ -9,6 +9,7 @@
 #include "../core/log.h"
 #include "../profiling/profiler.h"
 #include <algorithm>
+#include <bitset>
 #include <cstdint>
 
 namespace netudp {
@@ -83,46 +84,31 @@ public:
     static constexpr float LOSS_THRESHOLD_HIGH = 0.05F;
     static constexpr float LOSS_THRESHOLD_LOW = 0.01F;
     static constexpr int WINDOW_SIZE = 64;
+    static constexpr int MIN_NEW_RESULTS = 10; /* between two changes of the rate */
 
     void init(uint32_t max_rate = DEFAULT_MAX_RATE) {
         send_rate_ = max_rate;
         max_send_rate_ = max_rate;
-        total_packets_ = 0;
-        lost_packets_ = 0;
-        rtt_samples_ = 0;
+        reset();
     }
 
     /** Record a packet ack result. */
-    void on_packet_acked() {
-        total_packets_++;
-        if (total_packets_ > WINDOW_SIZE) {
-            total_packets_ = WINDOW_SIZE;
-            if (lost_packets_ > 0) {
-                lost_packets_--;
-            }
-        }
-    }
-
-    void on_packet_lost() {
-        total_packets_++;
-        lost_packets_++;
-        if (total_packets_ > WINDOW_SIZE) {
-            total_packets_ = WINDOW_SIZE;
-        }
-    }
+    void on_packet_acked() { add_result(false); }
+    void on_packet_lost() { add_result(true); }
 
     void on_rtt_sample() {
         rtt_samples_++;
     }
 
-    /** Evaluate and adjust send rate. Call once per RTT interval. */
+    /** Evaluate and adjust send rate. Call once per RTT interval. Waits for new results after each look. */
     void evaluate() {
         NETUDP_ZONE("cong::evaluate");
-        if (total_packets_ < 10) {
+        if (new_results_ < MIN_NEW_RESULTS) {
             return; /* Not enough data */
         }
+        new_results_ = 0;
 
-        float loss_rate = static_cast<float>(lost_packets_) / static_cast<float>(total_packets_);
+        const float loss_rate = this->loss_rate();
 
         if (loss_rate > LOSS_THRESHOLD_HIGH) {
             /* Multiplicative decrease */
@@ -151,21 +137,30 @@ public:
         if (total_packets_ == 0) {
             return 0.0F;
         }
-        return static_cast<float>(lost_packets_) / static_cast<float>(total_packets_);
+        return static_cast<float>(lost_.count()) / static_cast<float>(total_packets_);
     }
 
     void reset() {
         send_rate_ = max_send_rate_;
         total_packets_ = 0;
-        lost_packets_ = 0;
+        new_results_ = 0;
+        lost_.reset();
         rtt_samples_ = 0;
     }
 
 private:
+    void add_result(bool lost) {
+        lost_ <<= 1;
+        lost_[0] = lost;
+        total_packets_ = (std::min)(total_packets_ + 1, WINDOW_SIZE);
+        new_results_++;
+    }
+
     uint32_t send_rate_ = DEFAULT_MAX_RATE;
     uint32_t max_send_rate_ = DEFAULT_MAX_RATE;
     int total_packets_ = 0;
-    int lost_packets_ = 0;
+    int new_results_ = 0;
+    std::bitset<WINDOW_SIZE> lost_; /* bit N: the result N before the newest */
     int rtt_samples_ = 0;
 };
 

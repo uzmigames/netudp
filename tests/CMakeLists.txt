@@ -30,6 +30,7 @@ add_executable(netudp_tests
     test_handshake.cpp
     test_lossy_network.cpp
     test_sessions.cpp
+    test_congestion.cpp
     test_server_threads.cpp
     test_reliability.cpp
     test_channels.cpp

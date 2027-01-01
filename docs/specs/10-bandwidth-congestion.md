@@ -46,7 +46,9 @@ bool can_send() const { return queued_bits <= 0; }
 
 ### REQ-10.3: AIMD Congestion Control
 
-Track loss rate from ack_bits over sliding window (last 64 packets):
+Track loss rate from ack_bits over sliding window (last 64 packets). A packet SHALL count as lost, once, when the
+acks show a packet sent 3 or more after it and not the packet itself. Packets older than the ack bits are unknown
+and do not count. The rate changes only after 10 or more new results, so that one loss is not punished again and again:
 
 ```cpp
 float loss_rate = (float)lost_packets / total_packets;

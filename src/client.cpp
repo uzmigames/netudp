@@ -230,7 +230,10 @@ void netudp_client_update(netudp_client_t* client, double time) {
 
         /* Stats + congestion */
         client->conn.stats.update_throughput(time);
-        client->conn.congestion.evaluate();
+        if (time >= client->conn.next_slow_tick) {
+            client->conn.next_slow_tick = time + 0.1;
+            client->conn.congestion.evaluate();
+        }
         client->conn.cleanup_fragments(time);
     }
 
