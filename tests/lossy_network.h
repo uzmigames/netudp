@@ -44,11 +44,34 @@ struct Relay {
     uint8_t server_salt[netudp::SERVER_SALT_BYTES] = {};
     std::vector<uint8_t> last[2];     /* last packet each way, also a lost one */
 
+    netudp_address_t self = {};
+    bool mark_back = false;
+
+    /* Hands over everything that was sent up to now. Loopback keeps the order of packets but not every system
+     * delivers them at once (macOS does it in a thread of its own), so a mark is sent behind them, and waited for. */
+    void settle() {
+        mark_back = false;
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        const uint8_t mark = 0;
+        netudp::socket_send(&socket, &self, &mark, 1);
+        do {
+            pump();
+            if (!mark_back) {
+                std::this_thread::yield();
+            }
+        } while (!mark_back && std::chrono::steady_clock::now() < limit);
+        EXPECT_TRUE(mark_back) << "the loopback did not deliver in 2 seconds";
+    }
+
     void pump() {
         uint8_t buf[2048];
         netudp_address_t from = {};
         int len = 0;
         while ((len = netudp::socket_recv(&socket, &from, buf, sizeof(buf))) > 0) {
+            if (netudp_address_equal(&from, &self)) {
+                mark_back = true;
+                continue;
+            }
             int dir = netudp_address_equal(&from, &server) ? TO_CLIENT : TO_SERVER;
             if (dir == TO_SERVER) {
                 client = from;
@@ -111,7 +134,6 @@ protected:
     uint8_t crypto_mode = 0;
     double time = 1000.0;
     double dt = 0.016;
-    int nap_ms = 2;
     uint8_t key[32] = {};
     uint8_t token[2048] = {};
     std::vector<std::string> at_server;
@@ -122,10 +144,9 @@ protected:
     void SetUp() override {
         netudp_init();
 
-        netudp_address_t relay_addr = {};
-        ASSERT_EQ(netudp_parse_address("127.0.0.1:19711", &relay_addr), NETUDP_OK);
+        ASSERT_EQ(netudp_parse_address("127.0.0.1:19711", &relay.self), NETUDP_OK);
         ASSERT_EQ(netudp_parse_address("127.0.0.1:19710", &relay.server), NETUDP_OK);
-        ASSERT_EQ(netudp::socket_create(&relay.socket, &relay_addr, 1 << 20, 1 << 20), NETUDP_OK);
+        ASSERT_EQ(netudp::socket_create(&relay.socket, &relay.self, 1 << 20, 1 << 20), NETUDP_OK);
 
         for (int i = 0; i < 32; ++i) {
             key[i] = static_cast<uint8_t>(i + 1);
@@ -176,9 +197,8 @@ protected:
             time += dt;
             netudp_client_update(client, time);
             netudp_server_update(server, time);
-            std::this_thread::sleep_for(std::chrono::milliseconds(nap_ms));
-            relay.pump();
-            std::this_thread::sleep_for(std::chrono::milliseconds(nap_ms));
+            relay.settle(); /* what both sent is at the relay, and passed on */
+            relay.settle(); /* what the relay passed on is at both */
             collect();
         }
     }

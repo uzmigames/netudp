@@ -153,7 +153,6 @@ TEST_F(LossyNetworkTest, LostAckGivesNoSecondDelivery) {
 
 TEST_F(LossyNetworkTest, ManyQueuedMessagesAllArrive) {
     ASSERT_TRUE(connect());
-    nap_ms = 0;
     for (int channel : {ORDERED, UNORDERED}) {
         at_server.clear();
         at_client.clear();
@@ -176,7 +175,6 @@ TEST_F(LossyNetworkTest, ManyQueuedMessagesAllArrive) {
 /* The app does not read for a while: nothing may be lost when its queue of 256 is full. */
 TEST_F(LossyNetworkTest, SlowReaderLosesNothing) {
     ASSERT_TRUE(connect());
-    nap_ms = 0;
     Texts sent;
     reading = false;
     for (int i = 0; i < 400; ++i) {
@@ -211,7 +209,6 @@ TEST_F(LossyNetworkTest, LateSequencedMessageIsDropped) {
 /* Keys change after one hour: messages before, during and after it arrive. */
 TEST_F(LossyNetworkTest, ReliableMessagesSurviveKeyChange) {
     ASSERT_TRUE(connect());
-    nap_ms = 0;
     dt = 3.0;
     Texts sent;
     for (int i = 0; i < 1300; ++i) {
@@ -229,7 +226,6 @@ TEST_F(LossyNetworkTest, ReliableMessagesSurviveKeyChange) {
 
 TEST_F(LossyNetworkTest, BadLineDeliversEveryReliableMessageOnceInOrder) {
     ASSERT_TRUE(connect());
-    nap_ms = 0;
     relay.bad_line = true;
     for (int channel : {ORDERED, UNORDERED}) {
         at_server.clear();
@@ -317,7 +313,6 @@ TEST_F(LossyNetworkTest, LargeMessagesArriveOnEveryChannel) {
 
 TEST_F(LossyNetworkTest, LargeReliableMessagesSurviveBadLine) {
     ASSERT_TRUE(connect());
-    nap_ms = 0;
     relay.bad_line = true;
     for (int channel : {ORDERED, UNORDERED}) {
         at_server.clear();
@@ -344,7 +339,6 @@ TEST_F(LossyNetworkTest, LargeReliableMessagesSurviveBadLine) {
 /* Lost fragments lose their own message only, also when many stay incomplete. */
 TEST_F(LossyNetworkTest, LargeUnreliableMessagesArriveWholeOrNotAtAll) {
     ASSERT_TRUE(connect());
-    nap_ms = 0;
     relay.bad_line = true;
     for (int channel : {UNRELIABLE, SEQUENCED}) {
         at_server.clear();
