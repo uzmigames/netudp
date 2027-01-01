@@ -64,6 +64,8 @@ struct alignas(64) Connection {
 
     /* Crypto */
     crypto::KeyEpoch key_epoch;
+    uint8_t client_nonce[CLIENT_NONCE_BYTES] = {};
+    uint8_t server_salt[SERVER_SALT_BYTES] = {};
 
     /* Packet-level ack tracking */
     PacketTracker packet_tracker;
@@ -138,7 +140,8 @@ struct alignas(64) Connection {
 
     void init_subsystems(const netudp_channel_config_t* channel_configs, int n_channels, double time) {
         NETUDP_ZONE("conn::init");
-        /* Allocate heavy data for this active connection */
+        /* Allocate heavy data for this active connection; a client that connects again still has the old one */
+        delete cdata;
         cdata = new (std::nothrow) ConnectionData();
         if (cdata == nullptr) {
             return; /* Out of memory — connection will be non-functional */

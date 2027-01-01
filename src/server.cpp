@@ -5,6 +5,7 @@
 #include "connection/connection_io.h"
 #include "connection/connect_token.h"
 #include "connection/rate_limiter.h"
+#include "connection/token_replay.h"
 #include "connection/ddos.h"
 #include "socket/socket.h"
 #include "crypto/packet_crypto.h"
@@ -143,13 +144,7 @@ struct netudp_server {
     uint8_t challenge_key[32] = {};
     uint64_t challenge_sequence = 0;
 
-    /* Fingerprint anti-replay: hash(8 bytes) → (address, expire_time).
-     * O(1) lookup via FixedHashMap instead of O(N) linear scan. */
-    struct FingerprintValue {
-        netudp_address_t address;
-        uint64_t expire_time;
-    };
-    netudp::FixedHashMap<uint64_t, FingerprintValue, 2048> fingerprint_map;
+    netudp::TokenReplayGuard used_tokens;
 
     double current_time = 0.0;
     double last_time = 0.0;
@@ -611,6 +606,7 @@ void netudp_server_stop(netudp_server_t* server) {
     }
 
     server->address_to_slot.clear();
+    server->used_tokens.clear();
 
     if (server->connections != nullptr) {
         for (int i = 0; i < server->max_clients; ++i) {
@@ -777,7 +773,7 @@ static void server_dispatch_packet(netudp_server* server,
     uint8_t prefix      = data[0];
     uint8_t packet_type = prefix & 0x0F;
 
-    if (packet_type == 0x00 && len == 1078) {
+    if (packet_type == 0x00 && len == netudp::CONNECTION_REQUEST_BYTES) {
         if (!server->ddos.should_process_new_connection()) {
             NLOG_WARN("[netudp] dispatch: DDoS threshold exceeded, dropping connection request");
             return;
@@ -1001,6 +997,7 @@ void netudp_server_update(netudp_server_t* server, double time) {
     /* Rate limiter cleanup */
     if (time - server->last_cleanup_time > 1.0) {
         server->rate_limiter.cleanup(time);
+        server->used_tokens.remove_expired(static_cast<uint64_t>(time));
         server->last_cleanup_time = time;
     }
 }
@@ -1594,11 +1591,22 @@ void netudp_server_set_packet_handler(netudp_server_t* server, uint16_t packet_t
 
 namespace netudp {
 
+/** New keys for a connection, from its token, the number the client made and one of our own. */
+static void server_begin_session(Connection& conn, const PrivateConnectToken& priv,
+                                 const uint8_t* client_nonce, uint8_t cipher) {
+    std::memcpy(conn.client_nonce, client_nonce, CLIENT_NONCE_BYTES);
+    crypto::random_bytes(conn.server_salt, SERVER_SALT_BYTES);
+    crypto::begin_session(conn.key_epoch, priv.server_to_client_key, priv.client_to_server_key,
+                          conn.client_nonce, conn.server_salt);
+    conn.key_epoch.cipher = cipher;
+    conn.packet_tracker.reset(); /* its numbers are the nonce counters of the keys */
+}
+
 void server_handle_connection_request(netudp_server* server,
     const netudp_address_t* from, const uint8_t* packet, int packet_len) {
     NETUDP_ZONE("srv::conn_request");
-    if (packet_len != 1078) {
-        NLOG_WARN("[netudp] conn_request: bad packet length %d (expected 1078)", packet_len);
+    if (packet_len != CONNECTION_REQUEST_BYTES) {
+        NLOG_WARN("[netudp] conn_request: bad packet length %d (expected %d)", packet_len, CONNECTION_REQUEST_BYTES);
         return;
     }
 
@@ -1646,11 +1654,17 @@ void server_handle_connection_request(netudp_server* server,
     }
     crypto_wipe(decrypted, sizeof(decrypted));
 
+    const uint8_t* client_nonce = packet + CONNECTION_REQUEST_BYTES - CLIENT_NONCE_BYTES;
+    const uint8_t cipher = crypto::select_cipher(server->config.crypto_mode, (packet[0] & REQUEST_FLAG_AES_GCM) != 0);
+
     for (int i = 0; i < server->max_clients; ++i) {
         Connection& known = server->connections[i];
         if (known.active && known.client_id == priv.client_id) {
             /* Still asking and never heard from since: our answer was lost. */
             if (known.stats.packets_received == 0 && netudp_address_equal(&known.address, from)) {
+                if (std::memcmp(known.client_nonce, client_nonce, CLIENT_NONCE_BYTES) != 0) {
+                    server_begin_session(known, priv, client_nonce, cipher); /* It gave up and started again. */
+                }
                 server_send_accepted(server, i);
             }
             return;
@@ -1662,25 +1676,16 @@ void server_handle_connection_request(netudp_server* server,
     uint64_t fp_key = 0;
     std::memcpy(&fp_key, fp.hash, 8);
 
-    /* O(1) fingerprint anti-replay check */
-    auto* existing = server->fingerprint_map.find(fp_key);
-    if (existing != nullptr) {
-        if (!netudp_address_equal(&existing->address, from)) {
-            return; /* Same token used from different address — replay attack */
-        }
-        /* Same address reusing same token — allow (reconnect) */
+    /* The same address may use its token again (reconnect), another address is a replay attack. */
+    if (!server->used_tokens.may_use(fp_key, *from)) {
+        return;
     }
-
-    /* Insert/update fingerprint entry */
-    netudp_server::FingerprintValue fp_val;
-    fp_val.address = *from;
-    fp_val.expire_time = expire_ts;
-    server->fingerprint_map.insert(fp_key, fp_val);
 
     /* O(1) slot allocation from free stack */
     if (server->free_count <= 0) {
         return; /* No free slots */
     }
+    server->used_tokens.record(fp_key, *from, expire_ts);
     int slot = server->free_slots[--server->free_count];
 
     /* Establish connection with full subsystem init */
@@ -1700,11 +1705,7 @@ void server_handle_connection_request(netudp_server* server,
     server->active_slots[server->active_count++] = slot;
     conn.client_id = priv.client_id;
     std::memcpy(conn.user_data, priv.user_data, 256);
-    conn.key_epoch = crypto::KeyEpoch{};
-    std::memcpy(conn.key_epoch.tx_key, priv.server_to_client_key, 32);
-    std::memcpy(conn.key_epoch.rx_key, priv.client_to_server_key, 32);
-    conn.key_epoch.cipher = crypto::select_cipher(server->config.crypto_mode,
-                                                  (packet[0] & REQUEST_FLAG_AES_GCM) != 0);
+    server_begin_session(conn, priv, client_nonce, cipher);
     conn.timeout_seconds = priv.timeout_seconds;
 
     /* Init ALL subsystems */
@@ -1732,6 +1733,7 @@ void server_send_accepted(netudp_server* server, int slot) {
 
     /* Payload: slot_id(u16) + max_clients(i32) + AckFields(8) + cipher(1) = 15 bytes */
     uint8_t out[NETUDP_MAX_PACKET_ON_WIRE];
+    constexpr int salt_len = SERVER_SALT_BYTES;
     uint8_t payload[15];
     uint16_t sid = static_cast<uint16_t>(slot);
     std::memcpy(payload, &sid, 2);
@@ -1742,8 +1744,12 @@ void server_send_accepted(netudp_server* server, int slot) {
     payload[14] = conn.key_epoch.cipher;
 
     int total = seal_tracked(conn, server->protocol_id, PACKET_PREFIX_ACCEPTED,
-                            PACKET_NO_SLOT, payload, 15, now, out);
+                            PACKET_NO_SLOT, payload, 15, now, out + salt_len);
     if (total > 0) {
+        /* The client needs the salt to open the rest: it goes right after the prefix. */
+        out[0] = PACKET_PREFIX_ACCEPTED;
+        std::memcpy(out + 1, conn.server_salt, salt_len);
+        total += salt_len;
         server_send_packet(server, &conn.address, conn.cached_sa, conn.cached_sa_len,
                            out, total);
         conn.last_send_time = now;

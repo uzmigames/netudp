@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 - **Encryption is on by default**: `NETUDP_CRYPTO_AUTO` is now 0, so a zero config is encrypted, and `NETUDP_CRYPTO_NONE` is 4. **Breaking**: code that wrote the numbers 0 or 4 must use the names.
+- **Connection request and accepted answer are longer** (**breaking on the wire**): the request ends with 8 random bytes of the client (1086 bytes in all), and the accepted answer has 24 random bytes of the server after its prefix.
 
 ### Fixed
 - **Lost or reordered packets no longer kill the connection**: the receiver guessed the nonce counter, so after one missing packet nothing could be decrypted. Key epoch and counter are now in the packet header: `[prefix(1)][slot_id(2), client to server only][epoch(1)][counter(4)][ciphertext(N)]`. **Wire format change**: client and server must be updated together.
@@ -15,6 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Lost connection-accepted answer is sent again** while the client keeps asking. It has its own prefix (`0x12`).
 - **`crypto_mode` is honoured**: it was never read, and Windows (AES-GCM) and Linux (XChaCha20) could not talk to each other. Each connection now has its cipher: the client says in the request if it has AES-GCM (prefix `0x10`), the server chooses, and the accepted answer, always XChaCha20, carries the choice (1 byte more). **Wire format change**. An unknown mode makes `netudp_server_create` fail. XOR and NONE connections never change keys, because nothing proves who asked for it.
 - **Forged message length no longer overflows the receiver**: an authenticated peer could write up to about 170 bytes past a 1200-byte stack buffer of the server or the client. Messages over `NETUDP_MTU`, fragments over the fragment size and fragments of an unknown channel are now refused.
+- **Each connection has its own keys**: a token used again from the same address started the counters anew with the keys of the token, so nonces came back with the same key, which breaks AES-GCM, and recorded packets of the old connection were accepted. The keys are now derived from the token keys and the random bytes of both sides.
+- **Used tokens are remembered until they expire**: the table had 2048 places, was never emptied and, once full, let any token be used from another address without a word.
 
 ## [1.3.0] - 2026-04-13
 

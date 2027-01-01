@@ -24,6 +24,9 @@ static constexpr uint8_t REQUEST_FLAG_AES_GCM    = 0x10U;
 static constexpr uint8_t PACKET_PREFIX_DATA      = 0x14U;
 static constexpr uint8_t PACKET_PREFIX_KEEPALIVE = 0x15U;
 
+/** Prefix(1), version(13), protocol_id(8), expire_ts(8), nonce(24), private token(1024), client nonce(8). */
+static constexpr int CONNECTION_REQUEST_BYTES = 1078 + CLIENT_NONCE_BYTES;
+
 static constexpr int PACKET_NO_SLOT = -1;
 static constexpr int PACKET_NONCE_HEADER_BYTES = 5; /* epoch + counter */
 

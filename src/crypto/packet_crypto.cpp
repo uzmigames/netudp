@@ -35,6 +35,18 @@ static void derive_key(const uint8_t* old_key, uint32_t epoch_number, uint8_t* n
     crypto_wipe(info, sizeof(info));
 }
 
+void begin_session(KeyEpoch& keys, const uint8_t token_tx_key[32], const uint8_t token_rx_key[32],
+                   const uint8_t client_nonce[CLIENT_NONCE_BYTES], const uint8_t server_salt[SERVER_SALT_BYTES]) {
+    static constexpr char kLabel[] = "netudp-session";
+    uint8_t info[sizeof(kLabel) + CLIENT_NONCE_BYTES + SERVER_SALT_BYTES];
+    std::memcpy(info, kLabel, sizeof(kLabel));
+    std::memcpy(info + sizeof(kLabel), client_nonce, CLIENT_NONCE_BYTES);
+    std::memcpy(info + sizeof(kLabel) + CLIENT_NONCE_BYTES, server_salt, SERVER_SALT_BYTES);
+    keys = KeyEpoch{};
+    crypto_blake2b_keyed(keys.tx_key, 32, token_tx_key, 32, info, sizeof(info));
+    crypto_blake2b_keyed(keys.rx_key, 32, token_rx_key, 32, info, sizeof(info));
+}
+
 /* ======================================================================
  * Rekey implementation
  * ====================================================================== */

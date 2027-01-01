@@ -112,7 +112,7 @@ static constexpr int MAX_PAYLOAD            = MTU - CLEAR_HEADER_MAX_SIZE - ACK_
 
 **Note:** The previous `PACKET_HEADER_SIZE = 15` included a phantom `reserved(2)` field that did not appear in any layout. It has been corrected to `CLEAR_HEADER_MAX_SIZE = 13` (no reserved field). The `ACK_FIELDS_SIZE` is separated because it is inside the encrypted payload, not the clear header.
 
-### REQ-09.7: CONNECTION_REQUEST Format (Unencrypted, Fixed 1078 Bytes)
+### REQ-09.7: CONNECTION_REQUEST Format (Unencrypted, Fixed 1086 Bytes)
 
 ```
 Offset  Size    Field
@@ -122,8 +122,9 @@ Offset  Size    Field
 22      8       expire_timestamp
 30      24      connect_token_nonce
 54      1024    encrypted_private_connect_token
+1078    8       client_nonce (see REQ-05.4, session keys)
 ────────────────
-Total: 1078 bytes (fixed, no padding)
+Total: 1086 bytes (fixed, no padding)
 ```
 
 ## Scenarios

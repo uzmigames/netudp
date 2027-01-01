@@ -574,7 +574,7 @@ The authentication model follows netcode.io's proven connect token pattern exact
 ```
 Client                                     Server
   │                                           │
-  │  1. CONNECTION_REQUEST (1078 bytes)       │
+  │  1. CONNECTION_REQUEST (1086 bytes)       │
   │     [0x00][version][proto_id][expire]     │
   │     [nonce][encrypted_private_token]      │
   │ ─────────────────────────────────────────→│  Decrypt private token
@@ -583,7 +583,7 @@ Client                                     Server
   │                                           │  Check no duplicate client/address
   │                                           │  Add encryption mapping
   │                                           │
-  │  2. CONNECTION_CHALLENGE (< 1078 bytes)   │  Response < Request (anti-amplification)
+  │  2. CONNECTION_CHALLENGE (< 1086 bytes)   │  Response < Request (anti-amplification)
   │     [prefix][seq][challenge_seq]          │
   │     [encrypted_challenge_token]           │
   │ ←─────────────────────────────────────────│
@@ -873,7 +873,7 @@ A single UDP packet contains multiple **frames**. This maximizes information den
 ### 9.3 Packet Types (Unencrypted, Handshake Only)
 
 ```
-0x00  CONNECTION_REQUEST    — 1078 bytes, contains encrypted connect token
+0x00  CONNECTION_REQUEST    — 1086 bytes, contains encrypted connect token and client nonce
 0x01  CONNECTION_DENIED     — minimal, no state allocated
 0x02  CONNECTION_CHALLENGE  — challenge token (< request size)
 0x03  CONNECTION_RESPONSE   — challenge echo

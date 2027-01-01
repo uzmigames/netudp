@@ -59,13 +59,14 @@ SHALL return `NETUDP_OK` on success, `NETUDP_ERROR_INVALID_PARAM` on bad input.
 
 ### REQ-05.3: 4-Step Handshake
 
-**Step 1: CONNECTION_REQUEST (client → server, 1078 bytes)**
+**Step 1: CONNECTION_REQUEST (client → server, 1086 bytes)**
 ```
-[0x00] [version(13)] [protocol_id(8)] [expire(8)] [nonce(24)] [encrypted_private(1024)]
+[0x00] [version(13)] [protocol_id(8)] [expire(8)] [nonce(24)] [encrypted_private(1024)] [client_nonce(8)]
 ```
-Not encrypted. Fixed 1078 bytes.
+Not encrypted. Fixed 1086 bytes. `client_nonce` is random and new each time the client starts to connect, also at the
+next server of the token.
 
-**Step 2: CONNECTION_CHALLENGE (server → client, < 1078 bytes)**
+**Step 2: CONNECTION_CHALLENGE (server → client, < 1086 bytes)**
 ```
 [prefix] [seq(var)] [challenge_seq(8)] [encrypted_challenge_token(300)]
 ```
@@ -84,7 +85,7 @@ Client echoes challenge (proves it received step 2 at its claimed IP).
 Client now CONNECTED.
 
 ### REQ-05.4: Server Validation (strict order)
-1. Packet size != 1078 → ignore
+1. Packet size != 1086 → ignore
 2. Version mismatch → ignore
 3. Protocol ID mismatch → ignore
 4. Token expired → ignore
@@ -94,7 +95,7 @@ Client now CONNECTED.
 8. Client ID already connected → ignore
 9. Token fingerprint already used from different IP → ignore
 10. Record token fingerprint
-11. Server full → send DENIED (< 1078 bytes, anti-amplification)
+11. Server full → send DENIED (< 1086 bytes, anti-amplification)
 12. Add encryption mapping → send CHALLENGE
 
 **Token Fingerprint (anti-replay):**
@@ -110,9 +111,22 @@ struct TokenFingerprint {
 };
 ```
 
-The server SHALL maintain a hash set of recently seen fingerprints (capacity = `max_connections * 4`, evict oldest on overflow). A fingerprint is recorded after step 10 with the client's source IP. If the same fingerprint arrives from a different IP, the packet is rejected (step 9). Fingerprints are evicted when the corresponding token expires (based on `expire_timestamp`).
+The server SHALL remember the fingerprint of every token it accepted, without a fixed limit: only tokens signed with the private key get this far. A fingerprint is recorded with the client's source IP. If the same fingerprint arrives from a different IP, the packet is rejected (step 9). Fingerprints are evicted when the corresponding token expires (based on `expire_timestamp`).
 
-**Note on CONNECTION_REQUEST:** The wire packet does NOT include `create_timestamp` (which exists only in the public token at offsets 21-28 for backend validation). The CONNECTION_REQUEST contains only: prefix(1) + version_info(13) + protocol_id(8) + expire_timestamp(8) + nonce(24) + encrypted_private(1024) = 1078 bytes.
+**Note on CONNECTION_REQUEST:** The wire packet does NOT include `create_timestamp` (which exists only in the public token at offsets 21-28 for backend validation). The CONNECTION_REQUEST contains only: prefix(1) + version_info(13) + protocol_id(8) + expire_timestamp(8) + nonce(24) + encrypted_private(1024) + client_nonce(8) = 1086 bytes.
+
+**Session keys:**
+
+A token can be used again: by the same client after it left, and at each server of the token. So the two keys of the
+token SHALL NOT encrypt packets, or a nonce would come back with the same key. Each connection has its own keys:
+
+```
+session_key = BLAKE2b-256(key = token_key, "netudp-session\0" + client_nonce(8) + server_salt(24))
+```
+
+`server_salt` is random for each connection. The accepted answer carries it in the clear:
+`[0x12] [server_salt(24)] [epoch(1)] [counter(4)] [ciphertext]`. An old answer cannot be used again, because its keys
+belong to another `client_nonce`.
 
 ### REQ-05.5: Client State Machine
 

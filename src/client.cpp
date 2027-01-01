@@ -56,6 +56,7 @@ struct netudp_client {
 
 /* Internal functions */
 namespace netudp {
+void client_start_request(netudp_client* client);
 void client_send_pending(netudp_client* client);
 void client_handle_data_packet(netudp_client* client, const uint8_t* packet, int packet_len);
 }
@@ -138,20 +139,11 @@ void netudp_client_connect(netudp_client_t* client, uint8_t connect_token[2048])
     pos += 32;
     std::memcpy(client->server_to_client_key, connect_token + pos, 32);
 
-    /* Setup connection with all subsystems */
-    client->conn.key_epoch = netudp::crypto::KeyEpoch{};
-    std::memcpy(client->conn.key_epoch.tx_key, client->client_to_server_key, 32);
-    std::memcpy(client->conn.key_epoch.rx_key, client->server_to_client_key, 32);
     client->conn.init_subsystems(client->config.channels, client->config.num_channels, client->current_time);
 
     client->current_server_index = 0;
     client->state = netudp::ClientState::SENDING_REQUEST;
-    client->connect_start_time = client->current_time;
-    client->last_send_time = 0.0;
-
-    /* Connect UDP socket to server address — caches route, saves 1-3us per send */
-    const netudp_address_t* dest = &client->server_addresses[client->current_server_index];
-    netudp::socket_connect(&client->socket, dest);
+    netudp::client_start_request(client);
 }
 
 void netudp_client_update(netudp_client_t* client, double time) {
@@ -165,12 +157,12 @@ void netudp_client_update(netudp_client_t* client, double time) {
     if (client->state == netudp::ClientState::SENDING_REQUEST) {
         if (time - client->last_send_time > 0.1) {
             /*
-             * CONNECTION_REQUEST (1078 bytes):
+             * CONNECTION_REQUEST (1086 bytes):
              *   prefix(1)=0x00, or 0x10 with AES-GCM + version(13) + protocol_id(8) + expire_ts(8)
-             *   + nonce(24) + encrypted_private(1024)
+             *   + nonce(24) + encrypted_private(1024) + client_nonce(8)
              * Note: create_ts (token offset 21, 8 bytes) is NOT sent on wire.
              */
-            uint8_t request[1078];
+            uint8_t request[netudp::CONNECTION_REQUEST_BYTES];
             int rpos = 0;
             request[rpos++] = netudp::crypto::aesgcm_available() ? netudp::REQUEST_FLAG_AES_GCM : 0x00;
             std::memcpy(request + rpos, client->connect_token + 0, 13);  /* version */
@@ -182,11 +174,11 @@ void netudp_client_update(netudp_client_t* client, double time) {
             rpos += 8;
             std::memcpy(request + rpos, client->connect_token + 37, 24); /* nonce */
             rpos += 24;
-            int priv_bytes = 1078 - rpos; /* = 1024 */
-            std::memcpy(request + rpos, client->connect_token + 61,
-                        static_cast<size_t>(priv_bytes));
+            std::memcpy(request + rpos, client->connect_token + 61, netudp::TOKEN_PRIVATE_ENCRYPTED_SIZE);
+            rpos += netudp::TOKEN_PRIVATE_ENCRYPTED_SIZE;
+            std::memcpy(request + rpos, client->conn.client_nonce, netudp::CLIENT_NONCE_BYTES);
 
-            netudp::socket_send_connected(&client->socket, request, 1078);
+            netudp::socket_send_connected(&client->socket, request, sizeof(request));
             client->last_send_time = time;
         }
 
@@ -250,11 +242,20 @@ void netudp_client_update(netudp_client_t* client, double time) {
         uint8_t packet_type = prefix & 0x0F;
 
         if (prefix == netudp::PACKET_PREFIX_ACCEPTED && client->state == netudp::ClientState::SENDING_REQUEST) {
-            /* Connection accepted (phase 36: slot_id(u16) + max_clients(i32) + AckFields(8) + cipher(1) = 15 bytes) */
+            /* Connection accepted: prefix + server_salt(24), then as any packet with the payload
+             * slot_id(u16) + max_clients(i32) + AckFields(8) + cipher(1) = 15 bytes */
+            constexpr int salt_len = netudp::SERVER_SALT_BYTES;
+            if (received <= 1 + salt_len) {
+                continue;
+            }
+            netudp::crypto::begin_session(client->conn.key_epoch, client->client_to_server_key,
+                                          client->server_to_client_key, client->conn.client_nonce,
+                                          client->recv_buf + 1);
+            client->recv_buf[salt_len] = prefix;
             uint8_t payload[NETUDP_MAX_PACKET_ON_WIRE];
             uint16_t sequence = 0;
-            int pt_len = netudp::open_packet(client->conn.key_epoch, client->protocol_id,
-                                             client->recv_buf, received, false, time, payload, &sequence);
+            int pt_len = netudp::open_packet(client->conn.key_epoch, client->protocol_id, client->recv_buf + salt_len,
+                                             received - salt_len, false, time, payload, &sequence);
 
             uint8_t cipher = pt_len >= 15 ? payload[14] : static_cast<uint8_t>(NETUDP_CRYPTO_AUTO);
             if (cipher == NETUDP_CRYPTO_AUTO || cipher > NETUDP_CRYPTO_NONE ||
@@ -400,6 +401,15 @@ void netudp_client_flush(netudp_client_t* client) {
  * ====================================================================== */
 
 namespace netudp {
+
+/** Begin to ask the current server of the token for a connection. */
+void client_start_request(netudp_client* client) {
+    crypto::random_bytes(client->conn.client_nonce, CLIENT_NONCE_BYTES);
+    client->connect_start_time = client->current_time;
+    client->last_send_time = 0.0;
+    /* Connect UDP socket to server address — caches route, saves 1-3us per send */
+    socket_connect(&client->socket, &client->server_addresses[client->current_server_index]);
+}
 
 void client_send_pending(netudp_client* client) {
     NETUDP_ZONE("cli::send_pending");

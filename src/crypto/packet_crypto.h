@@ -21,6 +21,9 @@ namespace netudp {
 /** Tells the client which cipher the connection uses, so it is always XChaCha20 itself. */
 static constexpr uint8_t PACKET_PREFIX_ACCEPTED = 0x12U;
 
+static constexpr int CLIENT_NONCE_BYTES = 8;  /* at the end of the connection request */
+static constexpr int SERVER_SALT_BYTES  = 24; /* after the prefix of the accepted answer */
+
 namespace crypto {
 
 /* -----------------------------------------------------------------------
@@ -47,6 +50,13 @@ struct KeyEpoch {
     ReplayProtection replay;
     ReplayProtection old_replay;          /* window of old_rx_key during grace  */
 };
+
+/**
+ * Start the counters of a connection with keys of its own. A token may be used again, by the same client
+ * or at another server, so its keys never encrypt a packet: a nonce would come back with the same key.
+ */
+void begin_session(KeyEpoch& keys, const uint8_t token_tx_key[32], const uint8_t token_rx_key[32],
+                   const uint8_t client_nonce[CLIENT_NONCE_BYTES], const uint8_t server_salt[SERVER_SALT_BYTES]);
 
 /** Build a 24-byte nonce from a 64-bit counter (little-endian, zero-padded).
  *  Monocypher uses XChaCha20-Poly1305 with 24-byte nonces. */
