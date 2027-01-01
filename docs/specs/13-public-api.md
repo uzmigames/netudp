@@ -15,6 +15,7 @@ netudp_server_t* netudp_server_create(const char* address,
 void netudp_server_start(netudp_server_t* server, int max_clients);
 void netudp_server_stop(netudp_server_t* server);
 void netudp_server_update(netudp_server_t* server, double time);
+int  netudp_server_disconnect_client(netudp_server_t* server, int client_index, int reason);
 void netudp_server_destroy(netudp_server_t* server);
 
 // Client
@@ -23,6 +24,7 @@ netudp_client_t* netudp_client_create(const char* address,
 void netudp_client_connect(netudp_client_t* client, uint8_t* connect_token);
 void netudp_client_update(netudp_client_t* client, double time);
 void netudp_client_disconnect(netudp_client_t* client);
+int  netudp_client_disconnect_reason(const netudp_client_t* client); // given by the server, -1 if none
 void netudp_client_destroy(netudp_client_t* client);
 int  netudp_client_state(netudp_client_t* client);
 }

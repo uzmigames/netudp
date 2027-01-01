@@ -24,6 +24,7 @@
 
 struct netudp_client {
     netudp::ClientState state = netudp::ClientState::DISCONNECTED;
+    int disconnect_reason = -1; /* what the server gave when it put us out */
 
     netudp_client_config_t config = {};
     uint64_t protocol_id = 0;
@@ -103,6 +104,10 @@ void netudp_client_connect(netudp_client_t* client, uint8_t connect_token[2048])
         return;
     }
 
+    if (client->state == netudp::ClientState::CONNECTED) {
+        netudp_client_disconnect(client);
+    }
+    client->disconnect_reason = -1;
     std::memcpy(client->connect_token, connect_token, 2048);
 
     int pos = netudp::TOKEN_AFTER_PRIVATE;
@@ -289,6 +294,12 @@ void netudp_client_disconnect(netudp_client_t* client) {
         return;
     }
     NLOG_INFO("[netudp] client disconnect requested (slot=%d)", client->client_index);
+    if (client->state == netudp::ClientState::CONNECTED) {
+        netudp::send_goodbye(client->conn, client->protocol_id, client->server_slot_id, NETUDP_REASON_LEFT,
+                             client->current_time, [&](const uint8_t* packet, int len) {
+            netudp::socket_send_connected(&client->socket, packet, len);
+        });
+    }
     client->state = netudp::ClientState::DISCONNECTED;
     client->client_index = -1;
     client->conn.active = false;
@@ -298,6 +309,7 @@ void netudp_client_destroy(netudp_client_t* client) {
     if (client == nullptr) {
         return;
     }
+    netudp_client_disconnect(client);
     netudp::socket_destroy(&client->socket);
     crypto_wipe(client->client_to_server_key, 32);
     crypto_wipe(client->server_to_client_key, 32);
@@ -310,6 +322,10 @@ int netudp_client_state(const netudp_client_t* client) {
         return 0;
     }
     return static_cast<int>(client->state);
+}
+
+int netudp_client_disconnect_reason(const netudp_client_t* client) {
+    return client != nullptr ? client->disconnect_reason : -1;
 }
 
 int netudp_client_index(const netudp_client_t* client) {
@@ -440,7 +456,9 @@ void client_handle_data_packet(netudp_client* client, const uint8_t* packet, int
     conn.last_recv_time = client->current_time;
     conn.stats.on_packet_received(packet_len);
 
-    if (receive_payload(conn, sequence, plaintext, pt_len, client->current_time) >= 0) {
+    int reason = receive_payload(conn, sequence, plaintext, pt_len, client->current_time);
+    if (reason >= 0) {
+        client->disconnect_reason = reason;
         client->state = ClientState::DISCONNECTED;
         conn.active = false;
     }

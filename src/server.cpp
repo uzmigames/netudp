@@ -405,6 +405,29 @@ static void server_deactivate_slot(netudp_server* server, int slot) {
     }
 }
 
+static void server_send_goodbye(netudp_server* server, int slot, int reason) {
+    netudp::Connection& conn = server->connections[slot];
+    netudp::send_goodbye(conn, server->protocol_id, netudp::PACKET_NO_SLOT, static_cast<uint8_t>(reason),
+                         server->current_time, [&](const uint8_t* packet, int len) {
+        server_send_packet(server, &conn.address, conn.cached_sa, conn.cached_sa_len, packet, len);
+    });
+}
+
+/** The end of every connection: tell the application, then free the slot. */
+static void server_drop_client(netudp_server* server, int slot, int reason) {
+    netudp::Connection& conn = server->connections[slot];
+    conn.active = false; /* so that the callback cannot put the same client out again */
+    if (server->config.on_disconnect != nullptr) {
+        server->config.on_disconnect(server->config.callback_context, slot, reason);
+    }
+    const int* mapped = server->address_to_slot.find(conn.address);
+    if (mapped != nullptr && *mapped == slot) {
+        server->address_to_slot.remove(conn.address);
+    }
+    server_deactivate_slot(server, slot);
+    conn.reset();
+}
+
 /* ======================================================================
  * Extern "C" API
  * ====================================================================== */
@@ -603,6 +626,10 @@ void netudp_server_stop(netudp_server_t* server) {
         server->recv_queue = nullptr;
         server->send_queue = nullptr;
         server->pipeline_mode = false;
+    }
+
+    for (int a = 0; a < server->active_count; ++a) {
+        server_send_goodbye(server, server->active_slots[a], NETUDP_REASON_SERVER_STOPPED);
     }
 
     server->address_to_slot.clear();
@@ -822,6 +849,19 @@ static void sim_deliver_cb(void* ctx, const uint8_t* data, int len,
     server_dispatch_packet(dc->server, from, data, len);
 }
 
+int netudp_server_disconnect_client(netudp_server_t* server, int client_index, int reason) {
+    if (server == nullptr || server->connections == nullptr || client_index < 0 ||
+        client_index >= server->max_clients || reason < 0 || reason > 255) {
+        return NETUDP_ERROR_INVALID_PARAM;
+    }
+    if (!server->connections[client_index].active) {
+        return NETUDP_ERROR_NOT_CONNECTED;
+    }
+    server_send_goodbye(server, client_index, reason);
+    server_drop_client(server, client_index, reason);
+    return NETUDP_OK;
+}
+
 void netudp_server_update(netudp_server_t* server, double time) {
     NETUDP_ZONE("srv::update");
     if (server == nullptr || !server->running) {
@@ -909,12 +949,7 @@ void netudp_server_update(netudp_server_t* server, double time) {
             NLOG_WARN("[netudp] client %llu timed out (slot=%d, idle=%.1fs)",
                             (unsigned long long)conn.client_id, i,
                             time - conn.last_recv_time);
-            if (server->config.on_disconnect != nullptr) {
-                server->config.on_disconnect(server->config.callback_context, i, -4);
-            }
-            server->address_to_slot.remove(conn.address);
-            server_deactivate_slot(server, i);
-            conn.reset();
+            server_drop_client(server, i, NETUDP_REASON_TIMED_OUT);
             continue;
         }
         ++a;
@@ -1141,6 +1176,9 @@ int netudp_server_receive(netudp_server_t* server, int client_index,
             if (handler != nullptr) {
                 handler(server->packet_handler_ctx[ptype],
                         client_index, dmsg.bytes(), dmsg.size, dmsg.channel);
+                if (!conn.active) {
+                    return count; /* the handler put the client out */
+                }
                 continue; /* consumed — do not expose to app */
             }
         }
@@ -1714,12 +1752,13 @@ void server_handle_connection_request(netudp_server* server,
     NLOG_INFO("[netudp] client %llu connected (slot=%d)",
                     (unsigned long long)priv.client_id, slot);
 
+    /* Before the callback, which may put the client out. */
+    server_send_accepted(server, slot);
+
     if (server->config.on_connect != nullptr) {
         server->config.on_connect(server->config.callback_context,
                                    slot, priv.client_id, priv.user_data);
     }
-
-    server_send_accepted(server, slot);
 }
 
 /* ======================================================================
@@ -1785,12 +1824,7 @@ void server_handle_data_packet(netudp_server* server, int slot,
     if (reason >= 0) {
         NLOG_INFO("[netudp] client %llu disconnected (slot=%d, reason=%d)",
                         (unsigned long long)conn.client_id, slot, reason);
-        if (server->config.on_disconnect != nullptr) {
-            server->config.on_disconnect(server->config.callback_context, slot, reason);
-        }
-        server->address_to_slot.remove(conn.address);
-        server_deactivate_slot(server, slot);
-        conn.reset();
+        server_drop_client(server, slot, reason);
     }
 }
 

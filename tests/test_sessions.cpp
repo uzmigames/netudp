@@ -12,10 +12,29 @@ using namespace lossy;
 
 class SessionTest : public LossyNetworkTest {
 protected:
-    /* The server forgets the client, then the client comes back with the same token from the same address. */
+    int connected = 0;
+    std::vector<int> reasons; /* what on_disconnect got */
+    int put_out_on_connect = -1;
+
+    void configure(netudp_server_config_t& config) override {
+        config.callback_context = this;
+        config.on_connect = [](void* ctx, int index, uint64_t, const uint8_t*) {
+            auto* self = static_cast<SessionTest*>(ctx);
+            self->connected++;
+            if (self->put_out_on_connect >= 0) {
+                netudp_server_disconnect_client(self->server, index, self->put_out_on_connect);
+            }
+        };
+        config.on_disconnect = [](void* ctx, int index, int reason) {
+            auto* self = static_cast<SessionTest*>(ctx);
+            self->reasons.push_back(reason);
+            EXPECT_EQ(netudp_server_disconnect_client(self->server, index, 1), NETUDP_ERROR_NOT_CONNECTED);
+        };
+    }
+
+    /* The client leaves and comes back with the same token from the same address. */
     bool come_back() {
         netudp_client_disconnect(client);
-        time += 11.0;
         step(3);
         at_server.clear();
         at_client.clear();
@@ -48,6 +67,73 @@ TEST_F(SessionTest, SameTokenAgainGetsNewKeys) {
     step(2);
     EXPECT_EQ(at_server, Texts{"new message"});
     EXPECT_EQ(at_client, Texts{"new message"});
+}
+
+TEST_F(SessionTest, ServerLearnsAtOnceThatAClientLeft) {
+    ASSERT_TRUE(connect());
+    relay.drop[TO_SERVER] = 5; /* the first notices are lost */
+    netudp_client_disconnect(client);
+    step(3);
+    EXPECT_EQ(reasons, std::vector<int>{NETUDP_REASON_LEFT});
+    EXPECT_EQ(netudp_client_disconnect_reason(client), -1);
+
+    ASSERT_TRUE(come_back());
+    EXPECT_EQ(connected, 2);
+    netudp_client_destroy(client);
+    client = nullptr;
+    step(3);
+    EXPECT_EQ(reasons.size(), 2U);
+}
+
+TEST_F(SessionTest, ServerPutsAClientOut) {
+    ASSERT_TRUE(connect());
+    EXPECT_EQ(netudp_server_disconnect_client(nullptr, 0, 1), NETUDP_ERROR_INVALID_PARAM);
+    EXPECT_EQ(netudp_server_disconnect_client(server, 4, 1), NETUDP_ERROR_INVALID_PARAM);
+    EXPECT_EQ(netudp_server_disconnect_client(server, 0, 256), NETUDP_ERROR_INVALID_PARAM);
+    EXPECT_EQ(netudp_server_disconnect_client(server, 1, 1), NETUDP_ERROR_NOT_CONNECTED);
+
+    relay.drop[TO_CLIENT] = 5;
+    EXPECT_EQ(netudp_server_disconnect_client(server, 0, 42), NETUDP_OK);
+    EXPECT_EQ(reasons, std::vector<int>{42});
+    EXPECT_EQ(netudp_server_disconnect_client(server, 0, 42), NETUDP_ERROR_NOT_CONNECTED);
+    step(3);
+    EXPECT_EQ(netudp_client_state(client), 0);
+    EXPECT_EQ(netudp_client_disconnect_reason(client), 42);
+
+    ASSERT_TRUE(come_back());
+    EXPECT_EQ(netudp_client_disconnect_reason(client), -1);
+    send_both("again");
+    step(2);
+    EXPECT_EQ(at_server, Texts{"again"});
+    EXPECT_EQ(at_client, Texts{"again"});
+    EXPECT_EQ(reasons.size(), 1U);
+}
+
+TEST_F(SessionTest, ServerPutsAClientOutAsItComes) {
+    put_out_on_connect = 7;
+    step(20);
+    EXPECT_EQ(netudp_client_disconnect_reason(client), 7);
+    EXPECT_EQ(connected, 1);
+    EXPECT_EQ(reasons, std::vector<int>{7});
+}
+
+TEST_F(SessionTest, PacketHandlerPutsAClientOut) {
+    ASSERT_TRUE(connect());
+    netudp_server_set_packet_handler(server, 'x', [](void* ctx, int index, const void*, int, int) {
+        netudp_server_disconnect_client(static_cast<netudp_server_t*>(ctx), index, 9);
+    }, server);
+    EXPECT_EQ(netudp_client_send(client, ORDERED, "x1", 2, NETUDP_SEND_RELIABLE), NETUDP_OK);
+    EXPECT_EQ(netudp_client_send(client, ORDERED, "x2", 2, NETUDP_SEND_RELIABLE), NETUDP_OK);
+    step(4);
+    EXPECT_EQ(reasons, std::vector<int>{9});
+    EXPECT_EQ(netudp_client_disconnect_reason(client), 9);
+}
+
+TEST_F(SessionTest, ServerThatStopsTellsItsClients) {
+    ASSERT_TRUE(connect());
+    netudp_server_stop(server);
+    step(3);
+    EXPECT_EQ(netudp_client_disconnect_reason(client), NETUDP_REASON_SERVER_STOPPED);
 }
 
 TEST(TokenReplay, RemembersEveryTokenUntilItExpires) {

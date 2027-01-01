@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **The server can put a client out**: `netudp_server_disconnect_client(server, client_index, reason)`, and the client reads the reason with `netudp_client_disconnect_reason`. `netudp_server_stop` puts all clients out with `NETUDP_REASON_SERVER_STOPPED`.
+
 ### Changed
 - **Encryption is on by default**: `NETUDP_CRYPTO_AUTO` is now 0, so a zero config is encrypted, and `NETUDP_CRYPTO_NONE` is 4. **Breaking**: code that wrote the numbers 0 or 4 must use the names.
 - **Connection request and accepted answer are longer** (**breaking on the wire**): the request ends with 8 random bytes of the client (1086 bytes in all), and the accepted answer has 24 random bytes of the server after its prefix.
@@ -18,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Forged message length no longer overflows the receiver**: an authenticated peer could write up to about 170 bytes past a 1200-byte stack buffer of the server or the client. Messages over `NETUDP_MTU`, fragments over the fragment size and fragments of an unknown channel are now refused.
 - **Each connection has its own keys**: a token used again from the same address started the counters anew with the keys of the token, so nonces came back with the same key, which breaks AES-GCM, and recorded packets of the old connection were accepted. The keys are now derived from the token keys and the random bytes of both sides.
 - **Used tokens are remembered until they expire**: the table had 2048 places, was never emptied and, once full, let any token be used from another address without a word.
+- **A client that leaves tells the server**: `netudp_client_disconnect` sent nothing, so the player stayed in the world until the timeout and could not come back before it. The goodbye goes out 10 times, because nobody confirms it.
 
 ## [1.3.0] - 2026-04-13
 

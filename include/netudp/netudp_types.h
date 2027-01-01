@@ -90,6 +90,13 @@ typedef struct netudp_message {
 
 /* --- Callbacks --- */
 
+/** What on_disconnect gets when a client left by itself. */
+#define NETUDP_REASON_LEFT            0
+/** What clients get when netudp_server_stop puts them out. Free for other uses: 1 to 254. */
+#define NETUDP_REASON_SERVER_STOPPED  255
+/** What on_disconnect gets when nothing came from the client for the timeout of its token. */
+#define NETUDP_REASON_TIMED_OUT       (-4)
+
 typedef void (*netudp_connect_fn)(void* ctx, int client_index, uint64_t client_id,
                                    const uint8_t user_data[256]);
 typedef void (*netudp_disconnect_fn)(void* ctx, int client_index, int reason);

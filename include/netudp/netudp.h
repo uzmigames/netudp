@@ -37,6 +37,10 @@ void netudp_server_start(netudp_server_t* server, int max_clients);
 int  netudp_server_max_clients(const netudp_server_t* server);
 void netudp_server_stop(netudp_server_t* server);
 void netudp_server_update(netudp_server_t* server, double time);
+/** Put a client out. It learns the reason (0 to 255) at once; messages that wait to be sent are lost.
+ *  on_disconnect is called with the same reason before this returns.
+ *  Returns NETUDP_OK, NETUDP_ERROR_INVALID_PARAM or NETUDP_ERROR_NOT_CONNECTED. */
+int  netudp_server_disconnect_client(netudp_server_t* server, int client_index, int reason);
 void netudp_server_destroy(netudp_server_t* server);
 
 /* --- Client --- */
@@ -45,7 +49,11 @@ netudp_client_t* netudp_client_create(const char* address,
     const netudp_client_config_t* config, double time);
 void netudp_client_connect(netudp_client_t* client, uint8_t connect_token[2048]);
 void netudp_client_update(netudp_client_t* client, double time);
+/** Leave. The server learns it at once and calls on_disconnect with reason 0. */
 void netudp_client_disconnect(netudp_client_t* client);
+/** The reason the server gave when it put this client out (NETUDP_REASON_SERVER_STOPPED when it stopped),
+ *  or -1 when it did not. */
+int  netudp_client_disconnect_reason(const netudp_client_t* client);
 void netudp_client_destroy(netudp_client_t* client);
 int  netudp_client_state(const netudp_client_t* client);
 int  netudp_client_index(const netudp_client_t* client);

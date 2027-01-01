@@ -129,6 +129,16 @@ int main() {
 }
 ```
 
+### Leaving and Being Put Out
+
+```c
+netudp_server_disconnect_client(server, client, 42);      // 42: a reason of yours, 1 to 254
+netudp_client_disconnect_reason(client);                  // on the client: 42
+netudp_client_disconnect(client);                         // on_disconnect on the server: NETUDP_REASON_LEFT
+```
+
+The other side learns it at once, without waiting for the timeout. Messages that still wait to be sent are lost.
+
 ### Zero-Copy Buffer Send
 
 ```c

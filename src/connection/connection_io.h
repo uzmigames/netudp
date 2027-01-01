@@ -36,6 +36,26 @@ inline int seal_tracked(Connection& conn, uint64_t protocol_id, uint8_t prefix, 
 }
 
 /**
+ * Tell the peer that the connection ends. Nobody waits for an answer, so the packet goes out many times:
+ * with one packet of five lost, one goodbye in ten million is missed, and then the timeout does the work.
+ * @param send  void(const uint8_t* packet, int len), puts the packet in the socket
+ */
+template <typename Send>
+void send_goodbye(Connection& conn, uint64_t protocol_id, int slot, uint8_t reason, double now, Send send) {
+    constexpr int kCopies = 10;
+    for (int i = 0; i < kCopies; ++i) {
+        uint8_t payload[8 + 2];
+        write_ack_fields(conn.packet_tracker.build_ack_fields(now), payload);
+        wire::write_disconnect_frame(payload + 8, 2, reason);
+        uint8_t out[sizeof(payload) + 64]; /* header and tag are less than 64 bytes */
+        int total = seal_tracked(conn, protocol_id, PACKET_PREFIX_DATA, slot, payload, sizeof(payload), now, out);
+        if (total > 0) {
+            send(out, total);
+        }
+    }
+}
+
+/**
  * Send what is due: lost reliable messages first, then the channel queues, many frames per packet.
  * @param send  void(const uint8_t* packet, int len), puts the packet in the socket
  */

@@ -116,6 +116,8 @@ protected:
     std::vector<std::string> at_server;
     std::vector<std::string> at_client;
 
+    virtual void configure(netudp_server_config_t&) {}
+
     void SetUp() override {
         netudp_init();
 
@@ -138,6 +140,7 @@ protected:
             scfg.channels[i].type = kTypes[i];
             scfg.channels[i].max_message_size = NETUDP_MAX_MESSAGE_SIZE;
         }
+        configure(scfg);
         server = netudp_server_create("127.0.0.1:19710", &scfg, time);
         ASSERT_NE(server, nullptr);
         netudp_server_start(server, 4);
