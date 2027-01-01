@@ -28,7 +28,7 @@ jobs:
             shared_ext: so
             static_ext: a
             cmake_extra: "-DCMAKE_C_COMPILER=gcc-12 -DCMAKE_CXX_COMPILER=g++-12"
-          - os: macos-14
+          - os: macos-15
             target: macos-arm64
             shared_ext: dylib
             static_ext: a

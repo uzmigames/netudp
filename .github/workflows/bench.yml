@@ -13,60 +13,65 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install GCC 12
         run: |
           sudo apt-get update -y
           sudo apt-get install -y gcc-12 g++-12
 
-      - name: Configure (Release + bench enabled)
+      # Runners differ by 2x in speed, so the commit before is built and measured here too.
+      - name: Build this commit and the one before
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          cmake -B build/bench_ci \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DNETUDP_BUILD_BENCH=ON \
-            -DNETUDP_BUILD_TESTS=OFF \
-            -DCMAKE_C_COMPILER=gcc-12 \
-            -DCMAKE_CXX_COMPILER=g++-12
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || BASE=$(git rev-parse HEAD^)
+          echo "Baseline commit: $BASE"
+          git worktree add ../netudp_base "$BASE"
+          for src in . ../netudp_base; do
+            cmake -S "$src" -B "$src/build/bench_ci" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DNETUDP_BUILD_BENCH=ON \
+              -DNETUDP_BUILD_TESTS=OFF \
+              -DCMAKE_C_COMPILER=gcc-12 \
+              -DCMAKE_CXX_COMPILER=g++-12
+            cmake --build "$src/build/bench_ci" --config Release -j 4
+          done
 
-      - name: Build
-        run: cmake --build build/bench_ci --config Release -j 4
-
-      - name: Restore baseline
-        id: cache-baseline
-        uses: actions/cache/restore@v4
-        with:
-          path: bench_baseline.json
-          key: bench-baseline-${{ runner.os }}-${{ github.base_ref || 'main' }}
-
-      - name: Run benchmarks (pps + latency)
+      - name: Run benchmarks (pps + latency, both commits in turns)
         run: |
-          build/bench_ci/bench/netudp_bench \
-            --bench pps \
-            --warmup 2 \
-            --runs 20 \
-            --json bench_results_pps.json
-          build/bench_ci/bench/netudp_bench \
-            --bench latency \
-            --warmup 2 \
-            --runs 100 \
-            --json bench_results_latency.json
+          for round in $(seq 1 9); do
+            for side in baseline results; do
+              dir=.; [ "$side" = baseline ] && dir=../netudp_base
+              "$dir/build/bench_ci/bench/netudp_bench" --bench pps --warmup 2 --runs 20 \
+                --json "bench_${side}_pps_$round.json"
+              "$dir/build/bench_ci/bench/netudp_bench" --bench latency --warmup 2 --runs 100 \
+                --json "bench_${side}_latency_$round.json"
+            done
+          done
 
-      - name: Merge JSON results
+      - name: Merge JSON results (median of the rounds)
         run: |
           python3 - <<'EOF'
-          import json, glob
-          merged = []
-          for path in sorted(glob.glob("bench_results_*.json")):
-              with open(path) as f:
-                  merged.extend(json.load(f))
-          with open("bench_results.json", "w") as f:
-              json.dump(merged, f, indent=2)
+          import json, glob, statistics
+          for side in ("baseline", "results"):
+              runs = {}
+              for path in sorted(glob.glob(f"bench_{side}_*_*.json")):
+                  with open(path) as f:
+                      for r in json.load(f):
+                          runs.setdefault(r["name"], []).append(r)
+              merged = [dict(rs[0], **{k: statistics.median(r[k] for r in rs)
+                                       for k in ("ops_per_sec", "p99_ns")})
+                        for rs in runs.values()]
+              with open(f"bench_{side}.json", "w") as f:
+                  json.dump(merged, f, indent=2)
           EOF
 
       - name: Compare against baseline
         run: |
           python3 - <<'EOF'
-          import json, sys, os
+          import json, sys
 
           THRESHOLDS = {
               # Absolute minimums (CI environment, Release build, loopback UDP)
@@ -80,14 +85,8 @@ jobs:
           with open("bench_results.json") as f:
               current = {r["name"]: r for r in json.load(f)}
 
-          # Baseline comparison (optional — only if baseline exists)
-          baseline = {}
-          if os.path.exists("bench_baseline.json"):
-              with open("bench_baseline.json") as f:
-                  baseline = {r["name"]: r for r in json.load(f)}
-              print(f"Baseline loaded: {list(baseline.keys())}")
-          else:
-              print("No baseline found — establishing first baseline.")
+          with open("bench_baseline.json") as f:
+              baseline = {r["name"]: r for r in json.load(f)}
 
           failed = False
           for name, thresh in THRESHOLDS.items():
@@ -141,21 +140,12 @@ jobs:
           sys.exit(1 if failed else 0)
           EOF
 
-      - name: Save new baseline (main branch only)
-        if: github.ref == 'refs/heads/main' && success()
-        run: cp bench_results.json bench_baseline.json
-
-      - name: Store baseline in cache
-        if: github.ref == 'refs/heads/main' && success()
-        uses: actions/cache/save@v4
-        with:
-          path: bench_baseline.json
-          key: bench-baseline-${{ runner.os }}-main
-
       - name: Upload results as artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: bench-results-${{ github.sha }}
-          path: bench_results.json
+          path: |
+            bench_results.json
+            bench_baseline.json
           retention-days: 90

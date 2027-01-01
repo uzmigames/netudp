@@ -18,7 +18,7 @@ jobs:
           - os: ubuntu-22.04
             name: Linux (GCC 12)
             cmake_args: "-DCMAKE_C_COMPILER=gcc-12 -DCMAKE_CXX_COMPILER=g++-12"
-          - os: macos-14
+          - os: macos-15
             name: macOS (Clang)
             cmake_args: ""
 
