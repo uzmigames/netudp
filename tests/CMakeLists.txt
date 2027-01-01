@@ -32,6 +32,7 @@ add_executable(netudp_tests
     test_sessions.cpp
     test_congestion.cpp
     test_flood.cpp
+    test_crowd.cpp
     test_server_threads.cpp
     test_reliability.cpp
     test_channels.cpp
