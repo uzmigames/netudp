@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Connection request and accepted answer are longer** (**breaking on the wire**): the request ends with 8 random bytes of the client (1086 bytes in all), and the accepted answer has 24 random bytes of the server after its prefix.
 
 ### Fixed
+- **A port in use is refused on Windows**: `SO_REUSEADDR` let a second program bind the same port and take its packets; now `SO_EXCLUSIVEADDRUSE`.
 - **Lost or reordered packets no longer kill the connection**: the receiver guessed the nonce counter, so after one missing packet nothing could be decrypted. Key epoch and counter are now in the packet header: `[prefix(1)][slot_id(2), client to server only][epoch(1)][counter(4)][ciphertext(N)]`. **Wire format change**: client and server must be updated together.
 - **Server with 3 or more I/O threads**: worker threads built their packets in one shared buffer and pushed them into a queue made for one writer, so most packets were spoiled, and a worker that missed the short pause between two updates made `netudp_server_update` wait forever.
 - **Key change survives loss**: any packet of the new epoch announces it (no more single REKEY packet), the client now follows and starts key changes too, and late packets of the old keys are accepted only once.

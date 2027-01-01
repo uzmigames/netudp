@@ -99,10 +99,16 @@ int socket_create(Socket* out, const netudp_address_t* bind_addr,
         return NETUDP_ERROR_SOCKET;
     }
 
-    /* SO_REUSEADDR (server sockets) */
-    int reuse = 1;
-    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR,
-               reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    /* On Windows SO_REUSEADDR lets a second program bind a port in use and take
+     * its packets; SO_EXCLUSIVEADDRUSE refuses that. */
+#ifdef NETUDP_PLATFORM_WINDOWS
+    constexpr int kAddressOption = SO_EXCLUSIVEADDRUSE;
+#else
+    constexpr int kAddressOption = SO_REUSEADDR;
+#endif
+    int on = 1;
+    setsockopt(sock, SOL_SOCKET, kAddressOption,
+               reinterpret_cast<const char*>(&on), sizeof(on));
 
     /* SO_REUSEPORT (Linux only — enables kernel-level load balancing across threads) */
 #ifdef __linux__

@@ -25,6 +25,20 @@ TEST_F(SocketTest, CreateAndDestroy) {
     EXPECT_EQ(sock.handle, NETUDP_INVALID_SOCKET);
 }
 
+TEST_F(SocketTest, APortInUseIsRefused) {
+    netudp_address_t addr = {};
+    netudp_parse_address("127.0.0.1:19010", &addr);
+
+    netudp::Socket first;
+    netudp::Socket second;
+    ASSERT_EQ(netudp::socket_create(&first, &addr, 1 << 16, 1 << 16), NETUDP_OK);
+    EXPECT_NE(netudp::socket_create(&second, &addr, 1 << 16, 1 << 16), NETUDP_OK);
+
+    netudp::socket_destroy(&first);
+    ASSERT_EQ(netudp::socket_create(&second, &addr, 1 << 16, 1 << 16), NETUDP_OK);
+    netudp::socket_destroy(&second);
+}
+
 TEST_F(SocketTest, SendToSelfIPv4) {
     netudp_address_t bind_addr = {};
     netudp_parse_address("127.0.0.1:19001", &bind_addr);
