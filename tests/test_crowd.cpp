@@ -10,8 +10,11 @@
 #if defined(_WIN32)
 #include <windows.h>
 #include <psapi.h>
-#elif defined(__linux__)
-#include <unistd.h>
+#elif defined(__GLIBC__)
+#include <malloc.h>
+#if __GLIBC_PREREQ(2, 33)
+#define NETUDP_TEST_MALLINFO
+#endif
 #endif
 
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
@@ -26,7 +29,7 @@ namespace {
 
 using namespace lossy;
 
-/* Memory that this process holds, in MB. 0 where it says nothing, as sanitizers keep what was freed. */
+/* Memory that is allocated, in MB. 0 where it cannot be read, or where sanitizers keep what was freed. */
 double memory_held() {
     double bytes = 0.0;
 #if defined(NETUDP_TEST_SANITIZED)
@@ -35,15 +38,10 @@ double memory_held() {
     if (K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) != 0) {
         bytes = static_cast<double>(counters.PagefileUsage);
     }
-#elif defined(__linux__)
-    unsigned long total = 0;
-    unsigned long resident = 0;
-    if (FILE* file = std::fopen("/proc/self/statm", "r")) {
-        if (std::fscanf(file, "%lu %lu", &total, &resident) == 2) {
-            bytes = static_cast<double>(resident) * static_cast<double>(sysconf(_SC_PAGESIZE));
-        }
-        std::fclose(file);
-    }
+#elif defined(NETUDP_TEST_MALLINFO)
+    /* Not the resident pages: glibc keeps freed blocks, so those go up and down by 50 MB. */
+    const struct mallinfo2 info = mallinfo2();
+    bytes = static_cast<double>(info.uordblks) + static_cast<double>(info.hblkhd);
 #endif
     return bytes / (1024.0 * 1024.0);
 }
