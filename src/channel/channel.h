@@ -44,6 +44,7 @@ public:
         send_seq_ = 0;
         recv_seq_ = 0;
         last_delivered_seq_ = 0;
+        delivered_any_ = false;
         nagle_accumulate_time_ = 0.0;
         nagle_threshold_sec_ = static_cast<double>(config.nagle_ms) / 1000.0;
         stats_ = {};
@@ -129,7 +130,10 @@ public:
         return (now - nagle_accumulate_time_) >= nagle_threshold_sec_;
     }
 
-    /** Dequeue the next message to send. Returns false if no messages ready. */
+    /** The next message to send. Only valid when has_pending. */
+    const QueuedMessage& peek_send() const { return send_queue_.front(); }
+
+    /** Dequeue the next message to send (out may be null). Returns false if no messages ready. */
     bool dequeue_send(QueuedMessage* out) {
         NETUDP_ZONE("chan::dequeue_send");
         if (send_queue_.is_empty()) {
@@ -167,10 +171,11 @@ public:
         NETUDP_ZONE("chan::on_recv_seq");
         stats_.messages_received++;
         int16_t diff = static_cast<int16_t>(sequence - last_delivered_seq_);
-        if (diff <= 0 && last_delivered_seq_ != 0) {
+        if (diff <= 0 && delivered_any_) {
             return false; /* Stale, drop */
         }
         last_delivered_seq_ = sequence;
+        delivered_any_ = true;
         return true;
     }
 
@@ -195,6 +200,7 @@ private:
     uint16_t send_seq_ = 0;
     uint16_t recv_seq_ = 0;
     uint16_t last_delivered_seq_ = 0;
+    bool     delivered_any_ = false;
     double   nagle_accumulate_time_ = 0.0;
     double   nagle_threshold_sec_ = 0.0;
     bool     nagle_ready_ = false;
@@ -229,9 +235,10 @@ public:
     }
 
     /** Fast path: check pending_mask first, only call has_pending if bit is set.
-     *  Also updates the mask (clears bits for channels that drained). */
+     *  Also updates the mask (clears bits of empty channels, not of those that wait for Nagle).
+     *  Channels with a bit in blocked are skipped and stay pending. */
     static int next_channel_fast(Channel* channels, int num_channels,
-                                  double now, uint8_t& pending_mask) {
+                                  double now, uint8_t& pending_mask, uint8_t blocked = 0) {
         if (pending_mask == 0) { return -1; }
 
         int best = -1;
@@ -240,8 +247,10 @@ public:
 
         for (int i = 0; i < num_channels && i < 8; ++i) {
             if ((pending_mask & (1U << i)) == 0) { continue; }
-            if (channels[i].has_pending(now)) {
+            if (channels[i].send_queue_size() > 0) {
                 new_mask |= static_cast<uint8_t>(1U << i);
+            }
+            if ((blocked & (1U << i)) == 0 && channels[i].has_pending(now)) {
                 if (best < 0 || channels[i].priority() > best_priority) {
                     best = i;
                     best_priority = channels[i].priority();

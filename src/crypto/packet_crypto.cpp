@@ -89,7 +89,7 @@ void activate_rekey(KeyEpoch& epoch, double current_time) {
     std::memcpy(epoch.rx_key, new_rx, 32);
 
     /* Reset per-epoch counters */
-    epoch.tx_nonce_counter = 0;
+    epoch.tx_nonce_counter &= 0xFFFFU; /* the low 16 bits are the packet sequence, which goes on */
     epoch.bytes_transmitted = 0;
     epoch.epoch_start_time = current_time;
     epoch.epoch_number = next_epoch;

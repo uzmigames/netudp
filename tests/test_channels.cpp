@@ -265,22 +265,50 @@ TEST(ReliableChannel, RetransmitTimeout) {
     msg->send_time = 2.1;
 }
 
-TEST(ReliableChannel, MaxRetriesDropsMessage) {
+TEST(ReliableChannel, WindowIsFullAt64Unacked) {
+    netudp::ReliableChannelState state;
+    uint8_t data[] = {1};
+    for (uint16_t i = 0; i < 64; ++i) {
+        EXPECT_TRUE(state.record_send(data, 1, i, 0.0));
+    }
+    EXPECT_FALSE(state.record_send(data, 1, 64, 0.0));
+
+    /* Packet 32 confirms itself, packet 0 (the last bit) and not packet 1. */
+    state.process_acks({32, 1U << 31, 0});
+    EXPECT_EQ(state.oldest_unacked, 1U);
+    EXPECT_EQ(state.get_for_retransmit(32), nullptr);
+    EXPECT_NE(state.get_for_retransmit(33), nullptr);
+    EXPECT_TRUE(state.record_send(data, 1, 64, 0.0));
+}
+
+TEST(ReliableChannel, UnorderedDuplicatesAcrossWrap) {
+    netudp::ReliableChannelState state;
+    state.recv_seq = 65534;
+    state.mark_received_unordered(65534);
+    state.mark_received_unordered(1);
+    EXPECT_TRUE(state.is_received_unordered(65534));
+    EXPECT_FALSE(state.is_received_unordered(65535));
+    EXPECT_FALSE(state.is_received_unordered(0));
+    EXPECT_TRUE(state.is_received_unordered(1));
+    EXPECT_FALSE(state.is_received_unordered(2));
+    state.mark_received_unordered(100);
+    EXPECT_TRUE(state.is_received_unordered(0)); /* over 64 behind */
+}
+
+TEST(ReliableChannel, ManyRetriesKeepMessage) {
     netudp::ReliableChannelState state;
 
     uint8_t data[] = {1};
     state.record_send(data, 1, 0, 0.0);
 
-    /* Set retry count to MAX */
     auto* msg = state.get_for_retransmit(0);
     ASSERT_NE(msg, nullptr);
-    msg->retry_count = netudp::MAX_RETRIES;
+    msg->retry_count = 50;
 
-    /* Should be dropped, not returned for retransmit */
+    /* Given up, it would stop an ordered channel for good */
     uint16_t seqs[16];
     int count = state.find_retransmits(100.0, 1.0, seqs, 16);
-    EXPECT_EQ(count, 0);
-    EXPECT_EQ(state.messages_dropped(), 1U);
+    EXPECT_EQ(count, 1);
 }
 
 TEST(ReliableChannel, Reset) {

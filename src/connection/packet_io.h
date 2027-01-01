@@ -55,11 +55,12 @@ inline int seal_packet(crypto::KeyEpoch& keys, uint64_t protocol_id, uint8_t pre
 
 /**
  * Decrypt a packet made by seal_packet, following the peer to its next key epoch.
- * @param pt  Needs room for len bytes
+ * @param pt       Needs room for len bytes
+ * @param sequence Gets the packet sequence (low 16 bits of the nonce counter), may be null
  * @return    Payload length, or -1 when forged, repeated or too old
  */
 inline int open_packet(crypto::KeyEpoch& keys, uint64_t protocol_id, const uint8_t* packet, int len,
-                       bool has_slot, double now, uint8_t* pt) {
+                       bool has_slot, double now, uint8_t* pt, uint16_t* sequence = nullptr) {
     int pos = has_slot ? 3 : 1;
     if (len <= pos + PACKET_NONCE_HEADER_BYTES) {
         return -1;
@@ -68,6 +69,9 @@ inline int open_packet(crypto::KeyEpoch& keys, uint64_t protocol_id, const uint8
     uint32_t counter = 0;
     std::memcpy(&counter, packet + pos, 4);
     pos += 4;
+    if (sequence != nullptr) {
+        *sequence = static_cast<uint16_t>(counter);
+    }
     const uint8_t* ct = packet + pos;
     int ct_len = len - pos;
 

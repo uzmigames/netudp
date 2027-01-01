@@ -28,6 +28,7 @@ struct SentPacketRecord {
     double   send_time;
     uint16_t sequence;
     bool     acked;
+    bool     valid;
 };
 
 static constexpr int PACKET_WINDOW_SIZE = 33; /* Matches ack_bits (32 bits) + ack itself */
@@ -44,6 +45,7 @@ public:
         sent_[idx].sequence = seq;
         sent_[idx].send_time = time;
         sent_[idx].acked = false;
+        sent_[idx].valid = true;
         return seq;
     }
 
@@ -72,14 +74,16 @@ public:
             if (diff > 0) {
                 /* Shift ack_bits: new packets between old ack and new ack */
                 uint16_t shift = static_cast<uint16_t>(diff);
-                if (shift < 32) {
+                if (shift == 32) {
+                    recv_ack_bits_ = 1U << 31;
+                } else if (shift < 32) {
                     recv_ack_bits_ = (recv_ack_bits_ << shift) | (1U << (shift - 1));
                 } else {
                     recv_ack_bits_ = 0;
                 }
                 recv_ack_ = sequence;
                 recv_time_ = time;
-            } else if (diff < 0 && diff > -32) {
+            } else if (diff < 0 && diff >= -32) {
                 /* Older packet within ack_bits window */
                 int bit = static_cast<int>(-diff) - 1;
                 recv_ack_bits_ |= (1U << bit);
@@ -91,7 +95,8 @@ public:
     AckFields build_ack_fields(double now) const {
         NETUDP_ZONE("pkt::build_ack");
         AckFields fields = {};
-        fields.ack = recv_ack_;
+        /* Nothing received yet: a sequence the peer has not sent, so that it confirms nothing. */
+        fields.ack = received_any_ ? recv_ack_ : uint16_t{0xFFFF};
         fields.ack_bits = recv_ack_bits_;
         if (received_any_) {
             double delay = now - recv_time_;
@@ -141,13 +146,13 @@ public:
     /** Check if a specific sent packet was acked. */
     bool is_acked(uint16_t seq) const {
         int idx = seq % PACKET_WINDOW_SIZE;
-        return sent_[idx].acked && sent_[idx].sequence == seq;
+        return sent_[idx].valid && sent_[idx].acked && sent_[idx].sequence == seq;
     }
 
     /** Get send time of a packet (for RTT calculation). */
     double get_send_time(uint16_t seq) const {
         int idx = seq % PACKET_WINDOW_SIZE;
-        if (sent_[idx].sequence == seq) {
+        if (sent_[idx].valid && sent_[idx].sequence == seq) {
             return sent_[idx].send_time;
         }
         return -1.0;
@@ -166,7 +171,7 @@ public:
 private:
     bool mark_acked(uint16_t seq) {
         int idx = seq % PACKET_WINDOW_SIZE;
-        if (sent_[idx].sequence == seq && !sent_[idx].acked) {
+        if (sent_[idx].valid && sent_[idx].sequence == seq && !sent_[idx].acked) {
             sent_[idx].acked = true;
             return true;
         }

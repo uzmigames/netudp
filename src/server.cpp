@@ -2,7 +2,7 @@
 #include <netudp/netudp_token.h>
 #include <netudp/netudp_buffer.h>
 #include "connection/connection.h"
-#include "connection/packet_io.h"
+#include "connection/connection_io.h"
 #include "connection/connect_token.h"
 #include "connection/rate_limiter.h"
 #include "connection/ddos.h"
@@ -347,7 +347,7 @@ static void connection_worker_fn(netudp_server* server, int worker_id) {
 
             /* Fast-path: idle peer */
             bool needs_keepalive = (time - conn.last_send_time > 1.0);
-            if (conn.pending_mask == 0 && !needs_keepalive) {
+            if (!conn.has_work() && !needs_keepalive) {
                 if (time >= conn.next_slow_tick) {
                     conn.next_slow_tick = time + 0.1;
                     if (conn.cdata != nullptr) { conn.frag().cleanup_timeout(time); }
@@ -360,7 +360,7 @@ static void connection_worker_fn(netudp_server* server, int worker_id) {
             conn.budget.refill(dt, conn.congestion.send_rate());
             netudp::server_send_pending(server, i);
 
-            if (needs_keepalive) {
+            if (needs_keepalive || conn.ack_owed) {
                 netudp::server_send_keepalive(server, i);
             }
 
@@ -1038,7 +1038,7 @@ void netudp_server_update(netudp_server_t* server, double time) {
             /* Fast-path: idle peer with nothing to send and no keepalive due.
              * ENet does ~8 inline ops for idle peers. We do 2 comparisons. */
             bool needs_keepalive = (time - conn.last_send_time > 1.0);
-            if (conn.pending_mask == 0 && !needs_keepalive) {
+            if (!conn.has_work() && !needs_keepalive) {
                 /* Only slow tick check for idle peers */
                 if (time >= conn.next_slow_tick) {
                     conn.next_slow_tick = time + 0.1;
@@ -1057,7 +1057,7 @@ void netudp_server_update(netudp_server_t* server, double time) {
             conn.budget.refill(dt, conn.congestion.send_rate());
             netudp::server_send_pending(server, i);
 
-            if (needs_keepalive) {
+            if (needs_keepalive || conn.ack_owed) {
                 netudp::server_send_keepalive(server, i);
             }
 
@@ -1253,6 +1253,7 @@ int netudp_server_receive(netudp_server_t* server, int client_index,
         messages[count++] = msg;
     }
 
+    netudp::deliver_ordered_messages(conn);
     return count;
 }
 
@@ -1820,9 +1821,7 @@ void server_send_accepted(netudp_server* server, int slot) {
     AckFields ack = conn.packet_tracker.build_ack_fields(now);
     write_ack_fields(ack, payload + 6);
 
-    conn.packet_tracker.send_packet(now);
-
-    int total = seal_packet(conn.key_epoch, server->protocol_id, PACKET_PREFIX_ACCEPTED,
+    int total = seal_tracked(conn, server->protocol_id, PACKET_PREFIX_ACCEPTED,
                             PACKET_NO_SLOT, payload, 14, now, server->send_buf);
     if (total > 0) {
         server_send_packet(server, &conn.address, conn.cached_sa, conn.cached_sa_len,
@@ -1842,8 +1841,9 @@ void server_handle_data_packet(netudp_server* server, int slot,
     Connection& conn = server->connections[slot];
 
     uint8_t plaintext[NETUDP_MAX_PACKET_ON_WIRE];
+    uint16_t sequence = 0;
     int pt_len = open_packet(conn.key_epoch, server->protocol_id, packet, packet_len,
-                             true, server->current_time, plaintext);
+                             true, server->current_time, plaintext, &sequence);
     if (pt_len < 0) {
         conn.stats.decrypt_failures++;
         server->ddos.on_bad_packet();
@@ -1855,139 +1855,16 @@ void server_handle_data_packet(netudp_server* server, int slot,
     conn.last_recv_time = server->current_time;
     conn.stats.on_packet_received(packet_len);
 
-    /* Parse AckFields (first 8 bytes of plaintext) */
-    if (pt_len < 8) {
-        return;
-    }
-
-    AckFields ack_fields = read_ack_fields(plaintext);
-
-    /* Process acks — determine which of our sent packets were received */
-    int newly_acked = conn.packet_tracker.process_acks(ack_fields);
-    for (int i = 0; i < newly_acked; ++i) {
-        conn.congestion.on_packet_acked();
-    }
-
-    /* RTT from ack */
-    double send_time = conn.packet_tracker.get_send_time(ack_fields.ack);
-    if (send_time > 0.0) {
-        conn.rtt.on_sample(send_time, server->current_time, ack_fields.ack_delay_us);
-        conn.congestion.on_rtt_sample();
-    }
-
-    /* Record that we received this packet (for our ack generation) */
-    uint16_t pkt_seq = 0; /* Would come from wire header — simplified for now */
-    conn.packet_tracker.on_packet_received(pkt_seq, server->current_time);
-
-    /* Parse frames after AckFields */
-    int pos = 8;
-    while (pos < pt_len) {
-        uint8_t frame_type = plaintext[pos];
-        pos++;
-
-        if (frame_type == wire::FRAME_UNRELIABLE_DATA && pos + 3 <= pt_len) {
-            uint8_t ch = plaintext[pos++];
-            int msg_len = read_message_len(plaintext, pt_len, pos);
-            if (msg_len < 0 || ch >= conn.num_channels) {
-                break;
-            }
-            conn.stats.messages_received++;
-            /* Deliver unreliable message */
-            DeliveredMessage dmsg;
-            std::memcpy(dmsg.data, plaintext + pos, static_cast<size_t>(msg_len));
-            dmsg.size = msg_len;
-            dmsg.channel = ch;
-            dmsg.sequence = 0;
-            dmsg.valid = true;
-            conn.delivered().push_back(dmsg);
-            pos += msg_len;
-
-        } else if (frame_type == wire::FRAME_RELIABLE_DATA && pos + 5 <= pt_len) {
-            uint8_t ch = plaintext[pos++];
-            uint16_t msg_seq = 0;
-            std::memcpy(&msg_seq, plaintext + pos, 2);
-            pos += 2;
-            int msg_len = read_message_len(plaintext, pt_len, pos);
-            if (msg_len < 0 || ch >= conn.num_channels) {
-                break;
-            }
-
-            uint8_t ch_type = conn.ch(ch).type();
-            if (ch_type == NETUDP_CHANNEL_RELIABLE_ORDERED) {
-                if (conn.rs(ch).buffer_received_ordered(msg_seq, plaintext + pos, msg_len)) {
-                    conn.rs(ch).deliver_ordered(
-                        [&](const uint8_t* data, int len, uint16_t seq) {
-                            DeliveredMessage dmsg;
-                            int copy_len = (std::min)(len, static_cast<int>(NETUDP_MTU));
-                            std::memcpy(dmsg.data, data, static_cast<size_t>(copy_len));
-                            dmsg.size = copy_len;
-                            dmsg.channel = ch;
-                            dmsg.sequence = seq;
-                            dmsg.valid = true;
-                            conn.delivered().push_back(dmsg);
-                            conn.stats.messages_received++;
-                        });
-                }
-            } else if (ch_type == NETUDP_CHANNEL_RELIABLE_UNORDERED) {
-                if (!conn.rs(ch).is_received_unordered(msg_seq)) {
-                    conn.rs(ch).mark_received_unordered(msg_seq);
-                    DeliveredMessage dmsg;
-                    int copy_len = (std::min)(static_cast<int>(msg_len), static_cast<int>(NETUDP_MTU));
-                    std::memcpy(dmsg.data, plaintext + pos, static_cast<size_t>(copy_len));
-                    dmsg.size = copy_len;
-                    dmsg.channel = ch;
-                    dmsg.sequence = msg_seq;
-                    dmsg.valid = true;
-                    conn.delivered().push_back(dmsg);
-                    conn.stats.messages_received++;
-                }
-            }
-            pos += msg_len;
-
-        } else if (frame_type == wire::FRAME_FRAGMENT_DATA && pos + 5 <= pt_len) {
-            uint8_t ch = plaintext[pos++];
-            uint16_t msg_id = 0;
-            std::memcpy(&msg_id, plaintext + pos, 2);
-            pos += 2;
-            uint8_t frag_idx = plaintext[pos++];
-            uint8_t frag_cnt = plaintext[pos++];
-            int frag_len = pt_len - pos; /* Rest is fragment data */
-            if (frag_len <= 0 || ch >= conn.num_channels) {
-                break;
-            }
-
-            int out_size = 0;
-            const uint8_t* complete = conn.frag().on_fragment_received(
-                msg_id, frag_idx, frag_cnt, plaintext + pos, frag_len,
-                NETUDP_MTU - 64, server->current_time, &out_size
-            );
-            if (complete != nullptr && out_size > 0) {
-                DeliveredMessage dmsg;
-                int copy_len = (std::min)(out_size, static_cast<int>(NETUDP_MTU));
-                std::memcpy(dmsg.data, complete, static_cast<size_t>(copy_len));
-                dmsg.size = copy_len;
-                dmsg.channel = ch;
-                dmsg.valid = true;
-                conn.delivered().push_back(dmsg);
-                conn.stats.fragments_received++;
-            }
-            conn.stats.fragments_received++;
-            pos = pt_len; /* Fragment consumes rest */
-
-        } else if (frame_type == wire::FRAME_DISCONNECT) {
-            int reason = (pos < pt_len) ? plaintext[pos] : 0;
-            NLOG_INFO("[netudp] client %llu disconnected (slot=%d, reason=%d)",
-                            (unsigned long long)conn.client_id, slot, reason);
-            if (server->config.on_disconnect != nullptr) {
-                server->config.on_disconnect(server->config.callback_context, slot, reason);
-            }
-            server->address_to_slot.remove(conn.address);
-            server_deactivate_slot(server, slot);
-            conn.reset();
-            return;
-        } else {
-            break; /* Unknown frame type */
+    int reason = receive_payload(conn, sequence, plaintext, pt_len, server->current_time);
+    if (reason >= 0) {
+        NLOG_INFO("[netudp] client %llu disconnected (slot=%d, reason=%d)",
+                        (unsigned long long)conn.client_id, slot, reason);
+        if (server->config.on_disconnect != nullptr) {
+            server->config.on_disconnect(server->config.callback_context, slot, reason);
         }
+        server->address_to_slot.remove(conn.address);
+        server_deactivate_slot(server, slot);
+        conn.reset();
     }
 }
 
@@ -1995,119 +1872,13 @@ void server_handle_data_packet(netudp_server* server, int slot,
  * Internal: Send pending channel data
  * ====================================================================== */
 
-// NOLINTNEXTLINE(readability-function-cognitive-complexity) — coalescing loop with multiple frame types
 void server_send_pending(netudp_server* server, int slot) {
     NETUDP_ZONE("srv::send_pending");
     Connection& conn = server->connections[slot];
-    double now = server->current_time;
-
-    /* Check bandwidth */
-    if (!conn.budget.can_send()) {
-        return;
-    }
-
-    /* Reserve space for MAC (16 bytes) in payload budget */
-    static constexpr int kPayloadBudget = NETUDP_MTU;
-
-    /* Payload buffer: [AckFields 8][frame1][frame2]...[frameN] */
-    uint8_t payload[NETUDP_MTU];
-    int payload_pos = 0;
-    int frames_packed = 0;
-
-    /* Write AckFields once for this coalesced packet */
-    AckFields ack = conn.packet_tracker.build_ack_fields(now);
-    payload_pos += write_ack_fields(ack, payload + payload_pos);
-
-    /* Iterate channels, packing frames until MTU is full or queues are empty */
-    int ch_idx = ChannelScheduler::next_channel_fast(conn.cdata->channels, conn.num_channels, now, conn.pending_mask);
-    while (ch_idx >= 0) {
-        NETUDP_ZONE("srv::coalesce");
-
-        QueuedMessage qmsg;
-        if (!conn.ch(ch_idx).dequeue_send(&qmsg)) {
-            ch_idx = ChannelScheduler::next_channel_fast(conn.cdata->channels, conn.num_channels, now, conn.pending_mask);
-            continue;
-        }
-
-        /* Calculate frame overhead */
-        uint8_t ch_type = conn.ch(ch_idx).type();
-        bool is_reliable = (ch_type == NETUDP_CHANNEL_RELIABLE_ORDERED ||
-                            ch_type == NETUDP_CHANNEL_RELIABLE_UNORDERED);
-        int frame_overhead = is_reliable ? 6 : 4;
-        int needed = frame_overhead + qmsg.size;
-        int remaining = kPayloadBudget - payload_pos;
-
-        /* If this frame doesn't fit and we already have frames, flush first */
-        if (needed > remaining && frames_packed > 0) {
-            /* Flush current coalesced packet */
-            conn.packet_tracker.send_packet(now);
-
-            int total = seal_packet(conn.key_epoch, server->protocol_id, PACKET_PREFIX_DATA,
-                                    PACKET_NO_SLOT, payload, payload_pos, now, server->send_buf);
-            if (total < 0) {
-                NLOG_ERROR("[netudp] send_pending: encryption failed (slot=%d)", slot);
-                break;
-            }
-
-            server_send_packet(server, &conn.address, conn.cached_sa, conn.cached_sa_len, server->send_buf, total);
-            conn.last_send_time = now;
-            conn.stats.on_packet_sent(total);
-            conn.stats.frames_coalesced += static_cast<uint32_t>(frames_packed);
-            conn.budget.consume(total);
-
-            if (!conn.budget.can_send()) {
-                return;
-            }
-
-            /* Start new packet */
-            payload_pos = 0;
-            ack = conn.packet_tracker.build_ack_fields(now);
-            payload_pos += write_ack_fields(ack, payload + payload_pos);
-            frames_packed = 0;
-            remaining = kPayloadBudget - payload_pos;
-        }
-
-        /* Write frame into payload */
-        int frame_len = 0;
-        if (is_reliable) {
-            uint16_t pkt_seq = conn.packet_tracker.send_sequence();
-            conn.rs(ch_idx).record_send(qmsg.data, qmsg.size, pkt_seq, now);
-            frame_len = wire::write_reliable_frame(
-                payload + payload_pos, remaining,
-                static_cast<uint8_t>(ch_idx), qmsg.sequence, qmsg.data, qmsg.size);
-        } else {
-            frame_len = wire::write_unreliable_frame(
-                payload + payload_pos, remaining,
-                static_cast<uint8_t>(ch_idx), qmsg.data, qmsg.size);
-        }
-
-        if (frame_len < 0) {
-            NLOG_ERROR("[netudp] send_pending: frame encode failed (slot=%d, ch=%d)", slot, ch_idx);
-            break;
-        }
-
-        payload_pos += frame_len;
-        frames_packed++;
-
-        ch_idx = ChannelScheduler::next_channel_fast(conn.cdata->channels, conn.num_channels, now, conn.pending_mask);
-    }
-
-    /* Flush remaining frames */
-    if (frames_packed > 0) {
-        conn.packet_tracker.send_packet(now);
-
-        int total = seal_packet(conn.key_epoch, server->protocol_id, PACKET_PREFIX_DATA,
-                                PACKET_NO_SLOT, payload, payload_pos, now, server->send_buf);
-        if (total >= 0) {
-            server_send_packet(server, &conn.address, conn.cached_sa, conn.cached_sa_len, server->send_buf, total);
-            conn.last_send_time = now;
-            conn.stats.on_packet_sent(total);
-            conn.stats.frames_coalesced += static_cast<uint32_t>(frames_packed);
-            conn.budget.consume(total);
-        } else {
-            NLOG_ERROR("[netudp] send_pending: final encryption failed (slot=%d)", slot);
-        }
-    }
+    send_pending_messages(conn, server->protocol_id, PACKET_NO_SLOT, server->current_time, server->send_buf,
+        [&](const uint8_t* packet, int len) {
+            server_send_packet(server, &conn.address, conn.cached_sa, conn.cached_sa_len, packet, len);
+        });
 }
 
 /* ======================================================================
@@ -2124,9 +1895,7 @@ void server_send_keepalive(netudp_server* server, int slot) {
     AckFields ack = conn.packet_tracker.build_ack_fields(now);
     write_ack_fields(ack, payload);
 
-    conn.packet_tracker.send_packet(now);
-
-    int total = seal_packet(conn.key_epoch, server->protocol_id, PACKET_PREFIX_KEEPALIVE,
+    int total = seal_tracked(conn, server->protocol_id, PACKET_PREFIX_KEEPALIVE,
                             PACKET_NO_SLOT, payload, 8, now, server->send_buf);
     if (total <= 0) {
         return;

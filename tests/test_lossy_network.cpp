@@ -13,9 +13,11 @@
 #include "../src/connection/connect_token.h"
 #include "../src/wire/frame.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -32,6 +34,8 @@ struct Relay {
     bool swap_next[2] = {false, false}; /* deliver the next packet after the one behind it */
     bool repeat_next[2] = {false, false};
     std::vector<uint8_t> held[2];
+    bool bad_line = false; /* lose 20%, reorder 15% and repeat 10% of all packets */
+    std::mt19937 random{20261231};
 
     void pump() {
         uint8_t buf[2048];
@@ -43,6 +47,14 @@ struct Relay {
                 client = from;
             }
             const netudp_address_t* to = (dir == TO_SERVER) ? &server : &client;
+            if (bad_line) {
+                unsigned dice = random() % 100;
+                if (dice < 20) {
+                    continue;
+                }
+                swap_next[dir] = dice < 35 && held[dir].empty();
+                repeat_next[dir] = dice >= 90;
+            }
             if (drop[dir] > 0) {
                 drop[dir]--;
                 continue;
@@ -69,10 +81,17 @@ class LossyNetworkTest : public ::testing::Test {
 protected:
     static constexpr uint64_t kProtocol = 0x10551055ULL;
 
+    enum { UNRELIABLE, ORDERED, UNORDERED, SEQUENCED };
+    static constexpr uint8_t kTypes[4] = {NETUDP_CHANNEL_UNRELIABLE, NETUDP_CHANNEL_RELIABLE_ORDERED,
+                                          NETUDP_CHANNEL_RELIABLE_UNORDERED,
+                                          NETUDP_CHANNEL_UNRELIABLE_SEQUENCED};
+
     netudp_server_t* server = nullptr;
     netudp_client_t* client = nullptr;
     Relay relay;
     double time = 1000.0;
+    double dt = 0.016;
+    int nap_ms = 2;
     uint8_t token[2048] = {};
     std::vector<std::string> at_server;
     std::vector<std::string> at_client;
@@ -93,16 +112,20 @@ protected:
         netudp_server_config_t scfg = {};
         scfg.protocol_id = kProtocol;
         std::memcpy(scfg.private_key, key, 32);
-        scfg.num_channels = 1;
-        scfg.channels[0].type = NETUDP_CHANNEL_UNRELIABLE;
+        scfg.num_channels = 4;
+        for (int i = 0; i < 4; ++i) {
+            scfg.channels[i].type = kTypes[i];
+        }
         server = netudp_server_create("127.0.0.1:19710", &scfg, time);
         ASSERT_NE(server, nullptr);
         netudp_server_start(server, 4);
 
         netudp_client_config_t ccfg = {};
         ccfg.protocol_id = kProtocol;
-        ccfg.num_channels = 1;
-        ccfg.channels[0].type = NETUDP_CHANNEL_UNRELIABLE;
+        ccfg.num_channels = 4;
+        for (int i = 0; i < 4; ++i) {
+            ccfg.channels[i].type = kTypes[i];
+        }
         client = netudp_client_create(nullptr, &ccfg, time);
         ASSERT_NE(client, nullptr);
 
@@ -124,17 +147,22 @@ protected:
 
     void step(int count = 1) {
         for (int i = 0; i < count; ++i) {
-            time += 0.016;
+            time += dt;
             netudp_client_update(client, time);
             netudp_server_update(server, time);
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            std::this_thread::sleep_for(std::chrono::milliseconds(nap_ms));
             relay.pump();
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            std::this_thread::sleep_for(std::chrono::milliseconds(nap_ms));
             collect();
         }
     }
 
+    bool reading = true;
+
     void collect() {
+        if (!reading) {
+            return;
+        }
         netudp_message_t* msgs[16];
         int n = netudp_server_receive(server, 0, msgs, 16);
         for (int i = 0; i < n; ++i) {
@@ -183,11 +211,21 @@ protected:
     }
 
     /* One message each way, in a packet of its own. */
-    void send_both(const std::string& text) {
-        int size = static_cast<int>(text.size());
-        EXPECT_EQ(netudp_client_send(client, 0, text.data(), size, 0), NETUDP_OK);
-        EXPECT_EQ(netudp_server_send(server, 0, 0, text.data(), size, 0), NETUDP_OK);
+    void send_both(const std::string& text, int channel = UNRELIABLE) {
+        queue_both(text, channel);
         step();
+    }
+
+    void queue_both(const std::string& text, int channel) {
+        int size = static_cast<int>(text.size());
+        EXPECT_EQ(netudp_client_send(client, channel, text.data(), size, 0), NETUDP_OK);
+        EXPECT_EQ(netudp_server_send(server, 0, channel, text.data(), size, 0), NETUDP_OK);
+    }
+
+    void wait_for(size_t messages, int max_steps) {
+        for (int i = 0; i < max_steps && (at_server.size() < messages || at_client.size() < messages); ++i) {
+            step();
+        }
     }
 };
 
@@ -227,6 +265,138 @@ TEST_F(LossyNetworkTest, RepeatedPacketIsDeliveredOnce) {
     step(3);
     EXPECT_EQ(at_server, (Texts{"a", "b"}));
     EXPECT_EQ(at_client, (Texts{"a", "b"}));
+}
+
+TEST_F(LossyNetworkTest, LostReliableMessageIsSentAgain) {
+    ASSERT_TRUE(connect());
+    for (int channel : {ORDERED, UNORDERED}) {
+        at_server.clear();
+        at_client.clear();
+        relay.drop[TO_SERVER] = relay.drop[TO_CLIENT] = 1;
+        send_both("a", channel);
+        send_both("b", channel);
+        step(120);
+        if (channel == UNORDERED) {
+            std::sort(at_server.begin(), at_server.end());
+            std::sort(at_client.begin(), at_client.end());
+        }
+        EXPECT_EQ(at_server, (Texts{"a", "b"}));
+        EXPECT_EQ(at_client, (Texts{"a", "b"}));
+    }
+}
+
+TEST_F(LossyNetworkTest, LostAckGivesNoSecondDelivery) {
+    ASSERT_TRUE(connect());
+    for (int channel : {ORDERED, UNORDERED}) {
+        at_server.clear();
+        ASSERT_EQ(netudp_client_send(client, channel, "a", 1, 0), NETUDP_OK);
+        relay.drop[TO_CLIENT] = 3;
+        step(200);
+        EXPECT_EQ(relay.drop[TO_CLIENT], 0);
+        EXPECT_EQ(at_server, (Texts{"a"}));
+    }
+}
+
+TEST_F(LossyNetworkTest, ManyQueuedMessagesAllArrive) {
+    ASSERT_TRUE(connect());
+    nap_ms = 0;
+    for (int channel : {ORDERED, UNORDERED}) {
+        at_server.clear();
+        at_client.clear();
+        Texts sent;
+        for (int i = 0; i < 200; ++i) {
+            sent.push_back(std::to_string(1000 + i) + std::string(400, 'x'));
+            queue_both(sent.back(), channel);
+        }
+        wait_for(sent.size(), 1500);
+        step(50);
+        if (channel == UNORDERED) {
+            std::sort(at_server.begin(), at_server.end());
+            std::sort(at_client.begin(), at_client.end());
+        }
+        EXPECT_EQ(at_server, sent);
+        EXPECT_EQ(at_client, sent);
+    }
+}
+
+/* The app does not read for a while: nothing may be lost when its queue of 256 is full. */
+TEST_F(LossyNetworkTest, SlowReaderLosesNothing) {
+    ASSERT_TRUE(connect());
+    nap_ms = 0;
+    Texts sent;
+    reading = false;
+    for (int i = 0; i < 400; ++i) {
+        sent.push_back(std::to_string(i));
+        queue_both(sent.back(), i % 2 == 0 ? ORDERED : UNORDERED);
+        step();
+    }
+    step(50);
+    reading = true;
+    wait_for(sent.size(), 1500);
+    step(50);
+    std::sort(sent.begin(), sent.end());
+    std::sort(at_server.begin(), at_server.end());
+    std::sort(at_client.begin(), at_client.end());
+    EXPECT_EQ(at_server, sent);
+    EXPECT_EQ(at_client, sent);
+}
+
+TEST_F(LossyNetworkTest, LateSequencedMessageIsDropped) {
+    ASSERT_TRUE(connect());
+    send_both("a", SEQUENCED);
+    step(2);
+    relay.swap_next[TO_SERVER] = relay.swap_next[TO_CLIENT] = true;
+    send_both("b", SEQUENCED);
+    send_both("c", SEQUENCED);
+    send_both("d", SEQUENCED);
+    step(3);
+    EXPECT_EQ(at_server, (Texts{"a", "c", "d"}));
+    EXPECT_EQ(at_client, (Texts{"a", "c", "d"}));
+}
+
+/* Keys change after one hour: messages before, during and after it arrive. */
+TEST_F(LossyNetworkTest, ReliableMessagesSurviveKeyChange) {
+    ASSERT_TRUE(connect());
+    nap_ms = 0;
+    dt = 3.0;
+    Texts sent;
+    for (int i = 0; i < 1300; ++i) {
+        if (i % 5 == 0) {
+            relay.drop[TO_SERVER] = relay.drop[TO_CLIENT] = 1;
+            sent.push_back(std::to_string(i));
+            queue_both(sent.back(), ORDERED);
+        }
+        step();
+    }
+    wait_for(sent.size(), 100);
+    EXPECT_EQ(at_server, sent);
+    EXPECT_EQ(at_client, sent);
+}
+
+TEST_F(LossyNetworkTest, BadLineDeliversEveryReliableMessageOnceInOrder) {
+    ASSERT_TRUE(connect());
+    nap_ms = 0;
+    relay.bad_line = true;
+    for (int channel : {ORDERED, UNORDERED}) {
+        at_server.clear();
+        at_client.clear();
+        Texts sent;
+        for (int i = 0; i < 600; ++i) {
+            sent.push_back(std::to_string(1000 + i) + std::string(static_cast<size_t>(i % 300), 'x'));
+            queue_both(sent.back(), channel);
+            if (i % 3 == 0) {
+                step();
+            }
+        }
+        wait_for(sent.size(), 3000);
+        step(100);
+        if (channel == UNORDERED) {
+            std::sort(at_server.begin(), at_server.end());
+            std::sort(at_client.begin(), at_client.end());
+        }
+        EXPECT_EQ(at_server, sent);
+        EXPECT_EQ(at_client, sent);
+    }
 }
 
 TEST_F(LossyNetworkTest, LostAcceptedAnswerIsSentAgain) {
@@ -282,9 +452,10 @@ TEST_F(LossyNetworkTest, KeyChangeSurvivesLossReorderAndRepeat) {
     int old_len = seal_packet(a, kProtocol, PACKET_PREFIX_DATA, 3, text, 4, 1.0, old_packet);
     ASSERT_EQ(old_len, 4 + 24);
 
-    a.tx_nonce_counter = crypto::REKEY_NONCE_THRESHOLD;
+    a.tx_nonce_counter = crypto::REKEY_NONCE_THRESHOLD + 7;
     ASSERT_GT(seal_packet(a, kProtocol, PACKET_PREFIX_DATA, 3, text, 4, 1.0, lost), 0);
     EXPECT_EQ(a.epoch_number, 1U);
+    EXPECT_EQ(a.tx_nonce_counter, 8U); /* the packet sequence (low 16 bits) does not restart */
     int len = seal_packet(a, kProtocol, PACKET_PREFIX_DATA, 3, text, 4, 1.0, packet);
 
     /* A forged packet of the next epoch must not change the keys. */

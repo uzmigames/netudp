@@ -1,7 +1,7 @@
 #include <netudp/netudp.h>
 #include <netudp/netudp_token.h>
 #include "connection/connection.h"
-#include "connection/packet_io.h"
+#include "connection/connection_io.h"
 #include "connection/connect_token.h"
 #include "connection/client_state.h"
 #include "socket/socket.h"
@@ -209,14 +209,13 @@ void netudp_client_update(netudp_client_t* client, double time) {
         netudp::client_send_pending(client);
 
         /* Keepalive */
-        if (time - client->conn.last_send_time > 1.0) {
+        if (time - client->conn.last_send_time > 1.0 || client->conn.ack_owed) {
             uint8_t payload[8];
             netudp::AckFields ack = client->conn.packet_tracker.build_ack_fields(time);
             netudp::write_ack_fields(ack, payload);
-            client->conn.packet_tracker.send_packet(time);
 
-            int total = netudp::seal_packet(
-                client->conn.key_epoch, client->protocol_id, netudp::PACKET_PREFIX_KEEPALIVE,
+            int total = netudp::seal_tracked(
+                client->conn, client->protocol_id, netudp::PACKET_PREFIX_KEEPALIVE,
                 client->server_slot_id, payload, 8, time, client->send_buf);
             if (total > 0) {
                 netudp::socket_send_connected(&client->socket, client->send_buf, total);
@@ -253,8 +252,9 @@ void netudp_client_update(netudp_client_t* client, double time) {
         if (prefix == netudp::PACKET_PREFIX_ACCEPTED && client->state == netudp::ClientState::SENDING_REQUEST) {
             /* Connection accepted (phase 36: slot_id(u16) + max_clients(i32) + AckFields(8) = 14 bytes) */
             uint8_t payload[NETUDP_MAX_PACKET_ON_WIRE];
+            uint16_t sequence = 0;
             int pt_len = netudp::open_packet(client->conn.key_epoch, client->protocol_id,
-                                             client->recv_buf, received, false, time, payload);
+                                             client->recv_buf, received, false, time, payload, &sequence);
 
             if (pt_len >= 14) {
                 /* Phase 36 format: slot_id(u16) + max_clients(i32) + AckFields(8) */
@@ -269,6 +269,7 @@ void netudp_client_update(netudp_client_t* client, double time) {
                 client->state = netudp::ClientState::CONNECTED;
                 client->conn.last_recv_time = time;
                 client->conn.active = true;
+                client->conn.packet_tracker.on_packet_received(sequence, time);
                 NLOG_INFO("[netudp] client connected (slot=%d, max_clients=%d)",
                                 client->client_index, client->max_clients);
             }
@@ -374,6 +375,7 @@ int netudp_client_receive(netudp_client_t* client,
         messages[count++] = msg;
     }
 
+    netudp::deliver_ordered_messages(client->conn);
     return count;
 }
 
@@ -395,110 +397,13 @@ void netudp_client_flush(netudp_client_t* client) {
 
 namespace netudp {
 
-// NOLINTNEXTLINE(readability-function-cognitive-complexity) — coalescing loop with multiple frame types
 void client_send_pending(netudp_client* client) {
     NETUDP_ZONE("cli::send_pending");
-    Connection& conn = client->conn;
-    double now = client->current_time;
-
-    if (!conn.budget.can_send()) {
-        return;
-    }
-
-    static constexpr int kPayloadBudget = NETUDP_MTU;
-
-    uint8_t payload[NETUDP_MTU];
-    int payload_pos = 0;
-    int frames_packed = 0;
-
-    AckFields ack = conn.packet_tracker.build_ack_fields(now);
-    payload_pos += write_ack_fields(ack, payload + payload_pos);
-
-    int ch_idx = ChannelScheduler::next_channel(conn.cdata->channels, conn.num_channels, now);
-    while (ch_idx >= 0) {
-        NETUDP_ZONE("cli::coalesce");
-
-        QueuedMessage qmsg;
-        if (!conn.ch(ch_idx).dequeue_send(&qmsg)) {
-            ch_idx = ChannelScheduler::next_channel(conn.cdata->channels, conn.num_channels, now);
-            continue;
-        }
-
-        uint8_t ch_type = conn.ch(ch_idx).type();
-        bool is_reliable = (ch_type == NETUDP_CHANNEL_RELIABLE_ORDERED ||
-                            ch_type == NETUDP_CHANNEL_RELIABLE_UNORDERED);
-        int frame_overhead = is_reliable ? 6 : 4;
-        int needed = frame_overhead + qmsg.size;
-        int remaining = kPayloadBudget - payload_pos;
-
-        /* Flush if this frame doesn't fit and we already have frames */
-        if (needed > remaining && frames_packed > 0) {
-            conn.packet_tracker.send_packet(now);
-
-            int total = seal_packet(conn.key_epoch, client->protocol_id, PACKET_PREFIX_DATA,
-                                    client->server_slot_id, payload, payload_pos, now, client->send_buf);
-            if (total < 0) {
-                NLOG_ERROR("[netudp] cli::send_pending: encryption failed");
-                break;
-            }
-
-            socket_send_connected(&client->socket, client->send_buf, total);
-            conn.last_send_time = now;
-            conn.stats.on_packet_sent(total);
-            conn.stats.frames_coalesced += static_cast<uint32_t>(frames_packed);
-            conn.budget.consume(total);
-
-            if (!conn.budget.can_send()) {
-                return;
-            }
-
-            payload_pos = 0;
-            ack = conn.packet_tracker.build_ack_fields(now);
-            payload_pos += write_ack_fields(ack, payload + payload_pos);
-            frames_packed = 0;
-            remaining = kPayloadBudget - payload_pos;
-        }
-
-        int frame_len = 0;
-        if (is_reliable) {
-            uint16_t pkt_seq = conn.packet_tracker.send_sequence();
-            conn.rs(ch_idx).record_send(qmsg.data, qmsg.size, pkt_seq, now);
-            frame_len = wire::write_reliable_frame(
-                payload + payload_pos, remaining,
-                static_cast<uint8_t>(ch_idx), qmsg.sequence, qmsg.data, qmsg.size);
-        } else {
-            frame_len = wire::write_unreliable_frame(
-                payload + payload_pos, remaining,
-                static_cast<uint8_t>(ch_idx), qmsg.data, qmsg.size);
-        }
-
-        if (frame_len < 0) {
-            NLOG_ERROR("[netudp] cli::send_pending: frame encode failed (ch=%d)", ch_idx);
-            break;
-        }
-
-        payload_pos += frame_len;
-        frames_packed++;
-
-        ch_idx = ChannelScheduler::next_channel(conn.cdata->channels, conn.num_channels, now);
-    }
-
-    /* Flush remaining frames */
-    if (frames_packed > 0) {
-        conn.packet_tracker.send_packet(now);
-
-        int total = seal_packet(conn.key_epoch, client->protocol_id, PACKET_PREFIX_DATA,
-                                client->server_slot_id, payload, payload_pos, now, client->send_buf);
-        if (total >= 0) {
-            socket_send_connected(&client->socket, client->send_buf, total);
-            conn.last_send_time = now;
-            conn.stats.on_packet_sent(total);
-            conn.stats.frames_coalesced += static_cast<uint32_t>(frames_packed);
-            conn.budget.consume(total);
-        } else {
-            NLOG_ERROR("[netudp] cli::send_pending: final encryption failed");
-        }
-    }
+    client->conn.pending_mask = 0xFF; /* the client does not keep the mask: look at every channel */
+    send_pending_messages(client->conn, client->protocol_id, client->server_slot_id, client->current_time,
+                          client->send_buf, [&](const uint8_t* packet, int len) {
+                              socket_send_connected(&client->socket, packet, len);
+                          });
 }
 
 /* ======================================================================
@@ -509,8 +414,9 @@ void client_handle_data_packet(netudp_client* client, const uint8_t* packet, int
     NETUDP_ZONE("cli::data_packet");
     Connection& conn = client->conn;
     uint8_t plaintext[NETUDP_MAX_PACKET_ON_WIRE];
+    uint16_t sequence = 0;
     int pt_len = open_packet(conn.key_epoch, client->protocol_id, packet, packet_len,
-                             false, client->current_time, plaintext);
+                             false, client->current_time, plaintext, &sequence);
 
     if (pt_len < 0) {
         conn.stats.decrypt_failures++;
@@ -520,92 +426,9 @@ void client_handle_data_packet(netudp_client* client, const uint8_t* packet, int
     conn.last_recv_time = client->current_time;
     conn.stats.on_packet_received(packet_len);
 
-    if (pt_len < 8) {
-        return;
-    }
-
-    AckFields ack_fields = read_ack_fields(plaintext);
-    int newly_acked = conn.packet_tracker.process_acks(ack_fields);
-    for (int i = 0; i < newly_acked; ++i) {
-        conn.congestion.on_packet_acked();
-    }
-
-    double send_time = conn.packet_tracker.get_send_time(ack_fields.ack);
-    if (send_time > 0.0) {
-        conn.rtt.on_sample(send_time, client->current_time, ack_fields.ack_delay_us);
-        conn.congestion.on_rtt_sample();
-    }
-
-    conn.packet_tracker.on_packet_received(0, client->current_time);
-
-    int pos = 8;
-    while (pos < pt_len) {
-        uint8_t frame_type = plaintext[pos++];
-
-        if (frame_type == wire::FRAME_UNRELIABLE_DATA && pos + 3 <= pt_len) {
-            uint8_t ch = plaintext[pos++];
-            int msg_len = read_message_len(plaintext, pt_len, pos);
-            if (msg_len < 0 || ch >= conn.num_channels) {
-                break;
-            }
-            DeliveredMessage dmsg;
-            std::memcpy(dmsg.data, plaintext + pos, static_cast<size_t>(msg_len));
-            dmsg.size = msg_len;
-            dmsg.channel = ch;
-            dmsg.valid = true;
-            conn.delivered().push_back(dmsg);
-            conn.stats.messages_received++;
-            pos += msg_len;
-
-        } else if (frame_type == wire::FRAME_RELIABLE_DATA && pos + 5 <= pt_len) {
-            uint8_t ch = plaintext[pos++];
-            uint16_t msg_seq = 0;
-            std::memcpy(&msg_seq, plaintext + pos, 2);
-            pos += 2;
-            int msg_len = read_message_len(plaintext, pt_len, pos);
-            if (msg_len < 0 || ch >= conn.num_channels) {
-                break;
-            }
-
-            uint8_t ch_type = conn.ch(ch).type();
-            if (ch_type == NETUDP_CHANNEL_RELIABLE_ORDERED) {
-                if (conn.rs(ch).buffer_received_ordered(msg_seq, plaintext + pos, msg_len)) {
-                    conn.rs(ch).deliver_ordered(
-                        [&](const uint8_t* data, int len, uint16_t seq) {
-                            DeliveredMessage dm;
-                            int copy_len = (std::min)(len, static_cast<int>(NETUDP_MTU));
-                            std::memcpy(dm.data, data, static_cast<size_t>(copy_len));
-                            dm.size = copy_len;
-                            dm.channel = ch;
-                            dm.sequence = seq;
-                            dm.valid = true;
-                            conn.delivered().push_back(dm);
-                            conn.stats.messages_received++;
-                        });
-                }
-            } else if (ch_type == NETUDP_CHANNEL_RELIABLE_UNORDERED) {
-                if (!conn.rs(ch).is_received_unordered(msg_seq)) {
-                    conn.rs(ch).mark_received_unordered(msg_seq);
-                    DeliveredMessage dm;
-                    int copy_len = (std::min)(static_cast<int>(msg_len), static_cast<int>(NETUDP_MTU));
-                    std::memcpy(dm.data, plaintext + pos, static_cast<size_t>(copy_len));
-                    dm.size = copy_len;
-                    dm.channel = ch;
-                    dm.sequence = msg_seq;
-                    dm.valid = true;
-                    conn.delivered().push_back(dm);
-                    conn.stats.messages_received++;
-                }
-            }
-            pos += msg_len;
-
-        } else if (frame_type == wire::FRAME_DISCONNECT) {
-            client->state = ClientState::DISCONNECTED;
-            conn.active = false;
-            return;
-        } else {
-            break;
-        }
+    if (receive_payload(conn, sequence, plaintext, pt_len, client->current_time) >= 0) {
+        client->state = ClientState::DISCONNECTED;
+        conn.active = false;
     }
 }
 

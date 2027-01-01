@@ -98,6 +98,8 @@ struct alignas(64) Connection {
     double   next_slow_tick = 0.0;  /* Amortized cleanup/stats (phase 34) */
     uint32_t timeout_seconds = 10;
     uint8_t  pending_mask = 0;      /* 1 bit per channel with pending sends (phase 33) */
+    bool     ack_owed = false;      /* A reliable message came after our last packet */
+    bool     reliable_in_flight = false; /* Reliable messages may need to be sent again */
     uint16_t slot_id = 0xFFFF;     /* Slot index embedded in wire header (phase 36). 0xFFFF = unassigned. */
 
     /* Heartbeat / Integrity (phase 45) */
@@ -121,6 +123,16 @@ struct alignas(64) Connection {
     FragmentReassembler& frag()          { return cdata->fragment_reassembler; }
     FixedRingBuffer<DeliveredMessage, 256>& delivered() { return cdata->delivered_messages; }
 
+    /** Something to send now or to send again later. */
+    bool has_work() const { return pending_mask != 0 || ack_owed || reliable_in_flight; }
+
+    void reset_sending() {
+        budget = QueuedBitsBudget{};
+        pending_mask = 0;
+        ack_owed = false;
+        reliable_in_flight = false;
+    }
+
     void init_subsystems(const netudp_channel_config_t* channel_configs, int n_channels, double time) {
         NETUDP_ZONE("conn::init");
         /* Allocate heavy data for this active connection */
@@ -139,6 +151,7 @@ struct alignas(64) Connection {
         cdata->fragment_reassembler.init(NETUDP_MAX_MESSAGE_SIZE);
         bandwidth.init(time);
         congestion.init();
+        reset_sending();
         stats = ConnectionStats{};
         stats.last_throughput_time_ = time;
         cdata->delivered_messages.clear();
@@ -167,6 +180,7 @@ struct alignas(64) Connection {
         }
 
         congestion.reset();
+        reset_sending();
         last_ping_time = 0.0;
         last_pong_time = 0.0;
         timeout_left = 30.0;
