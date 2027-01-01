@@ -123,7 +123,7 @@ typedef struct netudp_channel_config {
     uint8_t  compression; /* 0=none, 1=stateful, 2=stateless */
     uint16_t nagle_ms;    /* Nagle timer in milliseconds (0 = disabled) */
     uint16_t _reserved;
-    int      max_message_size; /* 0 = no fragmentation support */
+    int      max_message_size; /* Up to NETUDP_MAX_MESSAGE_SIZE. 0 = NETUDP_MTU */
 } netudp_channel_config_t;
 
 /* --- Server config --- */

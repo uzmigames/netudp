@@ -14,14 +14,51 @@
 #include "../core/log.h"
 #include "../profiling/profiler.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <new>
 
 namespace netudp {
 
-struct QueuedMessage {
-    uint8_t  data[NETUDP_MTU];
-    int      size = 0;
+/** Bytes of a message: in place up to NETUDP_MTU, on the heap above it. */
+struct MessageBytes {
+    uint8_t data[NETUDP_MTU];
+    int     size = 0;
+    std::shared_ptr<uint8_t> large;
+
+    const uint8_t* bytes() const { return large ? large.get() : data; }
+
+    /** Copy the bytes of a message. False when there is no memory. */
+    bool store(const uint8_t* source, int len) {
+        uint8_t* target = data;
+        large.reset();
+        if (len > NETUDP_MTU) {
+            target = new (std::nothrow) uint8_t[static_cast<size_t>(len)];
+            if (target == nullptr) {
+                return false;
+            }
+            large.reset(target, std::default_delete<uint8_t[]>());
+        }
+        std::memcpy(target, source, static_cast<size_t>(len));
+        size = len;
+        return true;
+    }
+};
+
+inline bool is_reliable_channel(uint8_t type) {
+    return type == NETUDP_CHANNEL_RELIABLE_ORDERED || type == NETUDP_CHANNEL_RELIABLE_UNORDERED;
+}
+
+/** Largest message of a channel. 0 in the config: NETUDP_MTU. */
+inline int channel_message_limit(const netudp_channel_config_t& config) {
+    return (std::min)((std::max)(config.max_message_size, static_cast<int>(NETUDP_MTU)),
+                      static_cast<int>(NETUDP_MAX_MESSAGE_SIZE));
+}
+
+struct QueuedMessage : MessageBytes {
+    int      next_fragment = 0; /* Fragments already sent, when it does not fit one packet */
     uint16_t sequence = 0;
     uint16_t entity_id = 0;  /* State overwrite key (phase 41). 0 = no overwrite. */
     int      flags = 0;
@@ -66,8 +103,9 @@ public:
 private:
     bool queue_send_impl(const uint8_t* data, int size, int flags, uint16_t eid) {
         NETUDP_ZONE("chan::queue_send");
-        if (size <= 0 || size > NETUDP_MTU) {
-            NLOG_WARN("[netudp] chan::queue_send: message size %d out of range (max=%d)", size, NETUDP_MTU);
+        if (size <= 0 || size > channel_message_limit(config_)) {
+            NLOG_WARN("[netudp] chan::queue_send: message size %d out of range (max=%d)", size,
+                      channel_message_limit(config_));
             return false;
         }
 
@@ -75,10 +113,12 @@ private:
         if ((flags & NETUDP_SEND_STATE) != 0 && eid != 0) {
             for (int i = send_queue_.size() - 1; i >= 0; --i) {
                 QueuedMessage& existing = send_queue_[i];
-                if (existing.entity_id == eid && (existing.flags & NETUDP_SEND_STATE) != 0) {
+                if (existing.entity_id == eid && (existing.flags & NETUDP_SEND_STATE) != 0 &&
+                    existing.next_fragment == 0) {
                     /* Overwrite in-place — latest wins */
-                    std::memcpy(existing.data, data, static_cast<size_t>(size));
-                    existing.size = size;
+                    if (!existing.store(data, size)) {
+                        return false;
+                    }
                     existing.flags = flags;
                     /* Keep original sequence — position in queue unchanged */
                     if ((flags & NETUDP_SEND_NO_NAGLE) != 0 || (flags & NETUDP_SEND_NO_DELAY) != 0) {
@@ -95,8 +135,10 @@ private:
         }
 
         QueuedMessage msg;
-        std::memcpy(msg.data, data, static_cast<size_t>(size));
-        msg.size = size;
+        if (!msg.store(data, size)) {
+            NLOG_ERROR("[netudp] chan::queue_send: no memory for %d bytes", size);
+            return false;
+        }
         msg.sequence = send_seq_++;
         msg.entity_id = eid;
         msg.flags = flags;
@@ -131,7 +173,7 @@ public:
     }
 
     /** The next message to send. Only valid when has_pending. */
-    const QueuedMessage& peek_send() const { return send_queue_.front(); }
+    QueuedMessage& peek_send() { return send_queue_.front(); }
 
     /** Dequeue the next message to send (out may be null). Returns false if no messages ready. */
     bool dequeue_send(QueuedMessage* out) {

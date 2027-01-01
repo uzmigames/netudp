@@ -160,6 +160,34 @@ TEST(Fragment, InvalidParams) {
     EXPECT_EQ(reassembler.on_fragment_received(1, 0, 1, frag, 50, 49, 1.0, &out_size), nullptr);
 }
 
+TEST(Fragment, ShortFragmentBeforeTheLastIsRefused) {
+    netudp::FragmentReassembler reassembler;
+    ASSERT_TRUE(reassembler.init(netudp::DEFAULT_MAX_MESSAGE_SIZE));
+    int out_size = 0;
+    uint8_t frag[50] = {};
+    EXPECT_EQ(reassembler.on_fragment_received(1, 0, 2, frag, 10, 50, 1.0, &out_size), nullptr);
+    EXPECT_EQ(reassembler.on_fragment_received(1, 1, 2, frag, 50, 50, 1.0, &out_size), nullptr);
+}
+
+TEST(Fragment, FullSlotsEvictUnreliableAndRefuseReliable) {
+    for (bool reliable : {false, true}) {
+        netudp::FragmentReassembler reassembler;
+        ASSERT_TRUE(reassembler.init(netudp::DEFAULT_MAX_MESSAGE_SIZE, reliable));
+        int out_size = 0;
+        uint8_t frag[50] = {};
+        uint16_t last = netudp::MAX_CONCURRENT_REASSEMBLIES;
+        for (uint16_t id = 0; id < last; ++id) {
+            reassembler.on_fragment_received(id, 0, 2, frag, 50, 50, 1.0 + id, &out_size);
+        }
+        EXPECT_EQ(reassembler.has_room(last), !reliable);
+        EXPECT_TRUE(reassembler.has_room(0));
+        EXPECT_EQ(reassembler.cleanup_timeout(6.5), reliable ? 0 : 1);
+        reassembler.on_fragment_received(last, 0, 2, frag, 50, 50, 20.0, &out_size);
+        EXPECT_EQ(reassembler.on_fragment_received(last, 1, 2, frag, 50, 50, 20.0, &out_size) != nullptr, !reliable);
+        EXPECT_EQ(reassembler.on_fragment_received(0, 1, 2, frag, 50, 50, 20.0, &out_size) != nullptr, reliable);
+    }
+}
+
 /* ===== Wire Frame Tests ===== */
 
 TEST(WireFrame, UnreliableFrame) {

@@ -27,6 +27,8 @@ struct SentMessage {
     int      retry_count = 0;
     uint8_t  data[1200] = {};
     int      data_len = 0;
+    uint8_t  frag_index = 0;
+    uint8_t  frag_count = 0;       /* 0 = whole message, else this is one fragment of it */
     bool     acked = false;
     bool     valid = false;
 };
@@ -35,6 +37,8 @@ struct ReceivedMessage {
     uint16_t sequence = 0;
     uint8_t  data[1200] = {};
     int      data_len = 0;
+    uint8_t  frag_index = 0;
+    uint8_t  frag_count = 0;
     bool     valid = false;
 };
 
@@ -53,7 +57,8 @@ public:
     bool window_full() const { return in_flight() >= RELIABLE_BUFFER_SIZE; }
 
     /** Record a sent reliable message. */
-    bool record_send(const uint8_t* data, int len, uint16_t packet_seq, double time) {
+    bool record_send(const uint8_t* data, int len, uint16_t packet_seq, double time,
+                     uint8_t frag_index = 0, uint8_t frag_count = 0) {
         NETUDP_ZONE("rel::record_send");
         if (len <= 0 || len > 1200 || window_full()) {
             return false;
@@ -67,6 +72,8 @@ public:
         msg.retry_count = 0;
         std::memcpy(msg.data, data, static_cast<size_t>(len));
         msg.data_len = len;
+        msg.frag_index = frag_index;
+        msg.frag_count = frag_count;
         msg.acked = false;
         msg.valid = true;
 
@@ -146,7 +153,8 @@ public:
     }
 
     /** Buffer a received reliable ordered message. Returns true if new (not duplicate). */
-    bool buffer_received_ordered(uint16_t msg_seq, const uint8_t* data, int len) {
+    bool buffer_received_ordered(uint16_t msg_seq, const uint8_t* data, int len,
+                                 uint8_t frag_index = 0, uint8_t frag_count = 0) {
         NETUDP_ZONE("rel::buffer_recv");
         int16_t diff = static_cast<int16_t>(msg_seq - recv_seq);
         if (diff < 0) {
@@ -165,10 +173,15 @@ public:
         rmsg.sequence = msg_seq;
         std::memcpy(rmsg.data, data, static_cast<size_t>((std::min)(len, 1200)));
         rmsg.data_len = (std::min)(len, 1200);
+        rmsg.frag_index = frag_index;
+        rmsg.frag_count = frag_count;
         rmsg.valid = true;
 
         return true;
     }
+
+    /** The buffered message of a sequence, for the callback of deliver_ordered. */
+    const ReceivedMessage& received(uint16_t msg_seq) const { return recv_buffer_[msg_seq % RELIABLE_BUFFER_SIZE]; }
 
     /**
      * Deliver contiguous ordered messages starting from recv_seq.

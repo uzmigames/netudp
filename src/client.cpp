@@ -234,7 +234,7 @@ void netudp_client_update(netudp_client_t* client, double time) {
         /* Stats + congestion */
         client->conn.stats.update_throughput(time);
         client->conn.congestion.evaluate();
-        if (client->conn.cdata != nullptr) client->conn.frag().cleanup_timeout(time);
+        client->conn.cleanup_fragments(time);
     }
 
     /* Receive packets */
@@ -364,7 +364,7 @@ int netudp_client_receive(netudp_client_t* client,
             std::free(msg);
             break;
         }
-        std::memcpy(msg->data, dmsg.data, static_cast<size_t>(dmsg.size));
+        std::memcpy(msg->data, dmsg.bytes(), static_cast<size_t>(dmsg.size));
         msg->size = dmsg.size;
         msg->channel = dmsg.channel;
         msg->client_index = client->client_index;

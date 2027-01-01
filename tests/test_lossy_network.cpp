@@ -115,6 +115,7 @@ protected:
         scfg.num_channels = 4;
         for (int i = 0; i < 4; ++i) {
             scfg.channels[i].type = kTypes[i];
+            scfg.channels[i].max_message_size = NETUDP_MAX_MESSAGE_SIZE;
         }
         server = netudp_server_create("127.0.0.1:19710", &scfg, time);
         ASSERT_NE(server, nullptr);
@@ -125,6 +126,7 @@ protected:
         ccfg.num_channels = 4;
         for (int i = 0; i < 4; ++i) {
             ccfg.channels[i].type = kTypes[i];
+            ccfg.channels[i].max_message_size = NETUDP_MAX_MESSAGE_SIZE;
         }
         client = netudp_client_create(nullptr, &ccfg, time);
         ASSERT_NE(client, nullptr);
@@ -431,6 +433,85 @@ TEST_F(LossyNetworkTest, ForgedFragmentOfUnknownChannelIsRefused) {
     ASSERT_TRUE(connect());
     forge(TO_SERVER, {netudp::wire::FRAME_FRAGMENT_DATA, 200, 1, 0, 0, 1, 'x'});
     EXPECT_TRUE(at_server.empty());
+}
+
+/* Every 4 bytes hold their own position and the seed, so a fragment in the wrong place shows. */
+std::string large_text(int size, int seed) {
+    std::string text(static_cast<size_t>(size), '\0');
+    for (int i = 0; i < size; ++i) {
+        unsigned word = static_cast<unsigned>(i / 4) * 31U + static_cast<unsigned>(seed) * 1000003U;
+        text[static_cast<size_t>(i)] = static_cast<char>(word >> ((i % 4) * 8));
+    }
+    return text;
+}
+
+TEST_F(LossyNetworkTest, LargeMessagesArriveOnEveryChannel) {
+    ASSERT_TRUE(connect());
+    for (int channel : {UNRELIABLE, ORDERED, UNORDERED, SEQUENCED}) {
+        for (int size : {1186, 1187, 1190, 1200, 1201, 2372, 2373, 64 * 1024, NETUDP_MAX_MESSAGE_SIZE}) {
+            at_server.clear();
+            at_client.clear();
+            std::string text = large_text(size, channel);
+            queue_both(text, channel);
+            wait_for(1, 1000);
+            EXPECT_TRUE(at_server == Texts{text}) << "to server, channel " << channel << " size " << size;
+            EXPECT_TRUE(at_client == Texts{text}) << "to client, channel " << channel << " size " << size;
+        }
+    }
+    std::string over = large_text(NETUDP_MAX_MESSAGE_SIZE + 1, 0);
+    EXPECT_NE(netudp_client_send(client, ORDERED, over.data(), static_cast<int>(over.size()), 0), NETUDP_OK);
+    EXPECT_NE(netudp_server_send(server, 0, ORDERED, over.data(), static_cast<int>(over.size()), 0), NETUDP_OK);
+}
+
+TEST_F(LossyNetworkTest, LargeReliableMessagesSurviveBadLine) {
+    ASSERT_TRUE(connect());
+    nap_ms = 0;
+    relay.bad_line = true;
+    for (int channel : {ORDERED, UNORDERED}) {
+        at_server.clear();
+        at_client.clear();
+        Texts sent;
+        for (int i = 0; i < 60; ++i) {
+            /* one of 288 KB, some of 20 KB, many of 2 fragments, small ones between them */
+            int size = (i == 30) ? NETUDP_MAX_MESSAGE_SIZE : (i % 10 == 0) ? 20000 : (i % 3 == 0) ? 50 : 1300 + i;
+            sent.push_back(large_text(size, i));
+            queue_both(sent.back(), channel);
+        }
+        wait_for(sent.size(), 20000);
+        step(100);
+        if (channel == UNORDERED) {
+            std::sort(sent.begin(), sent.end());
+            std::sort(at_server.begin(), at_server.end());
+            std::sort(at_client.begin(), at_client.end());
+        }
+        EXPECT_TRUE(at_server == sent) << "to server, channel " << channel << " got " << at_server.size();
+        EXPECT_TRUE(at_client == sent) << "to client, channel " << channel << " got " << at_client.size();
+    }
+}
+
+/* Lost fragments lose their own message only, also when many stay incomplete. */
+TEST_F(LossyNetworkTest, LargeUnreliableMessagesArriveWholeOrNotAtAll) {
+    ASSERT_TRUE(connect());
+    nap_ms = 0;
+    relay.bad_line = true;
+    for (int channel : {UNRELIABLE, SEQUENCED}) {
+        at_server.clear();
+        at_client.clear();
+        Texts sent;
+        for (int i = 0; i < 200; ++i) {
+            sent.push_back(large_text(4000, i));
+            queue_both(sent.back(), channel);
+            step();
+        }
+        step(100);
+        for (const Texts* got : {&at_server, &at_client}) {
+            EXPECT_GT(got->size(), 40U) << "channel " << channel;
+            for (const std::string& text : *got) {
+                EXPECT_EQ(std::count(got->begin(), got->end(), text), 1);
+                EXPECT_TRUE(std::find(sent.begin(), sent.end(), text) != sent.end());
+            }
+        }
+    }
 }
 
 /* Key change, without network: the first packet of the new keys is the lost one. */

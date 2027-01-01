@@ -76,7 +76,7 @@ struct FragmentTracker {
     double   last_recv_time = 0.0;
     bool     active = false;
 
-    /* Reassembly buffer — pre-allocated per slot */
+    /* Reassembly buffer — allocated with the first fragment, freed with the message */
     uint8_t* buffer = nullptr;
     int      buffer_capacity = 0;
     int      fragment_sizes[MAX_FRAGMENT_COUNT] = {}; /* Size of each received fragment */
@@ -124,36 +124,44 @@ struct FragmentTracker {
         last_recv_time = 0.0;
         active = false;
         std::memset(fragment_sizes, 0, sizeof(fragment_sizes));
-        if (buffer != nullptr) {
-            std::memset(buffer, 0, static_cast<size_t>(buffer_capacity));
-        }
+        delete[] buffer;
+        buffer = nullptr;
+        buffer_capacity = 0;
     }
 };
 
 /**
- * Per-connection fragment reassembly manager.
- * Pre-allocates MAX_CONCURRENT_REASSEMBLIES slots.
+ * Fragment reassembly of one channel, up to MAX_CONCURRENT_REASSEMBLIES messages at a time.
+ * A reliable channel never gives up a started message: its fragments were already acked.
  */
 class FragmentReassembler {
 public:
-    bool init(int max_message_size) {
+    FragmentReassembler() = default;
+    FragmentReassembler(const FragmentReassembler&) = delete;
+    FragmentReassembler& operator=(const FragmentReassembler&) = delete;
+
+    bool init(int max_message_size, bool reliable = false) {
+        destroy();
         max_message_size_ = max_message_size;
-        for (int i = 0; i < MAX_CONCURRENT_REASSEMBLIES; ++i) {
-            trackers_[i].reset();
-            trackers_[i].buffer = new (std::nothrow) uint8_t[static_cast<size_t>(max_message_size)];
-            trackers_[i].buffer_capacity = max_message_size;
-            if (trackers_[i].buffer == nullptr) {
-                destroy();
-                return false;
+        reliable_ = reliable;
+        return true;
+    }
+
+    /** False when a fragment of this message would be refused for lack of a slot. */
+    bool has_room(uint16_t message_id) {
+        if (!reliable_ || find_tracker(message_id) != nullptr) {
+            return true;
+        }
+        for (const FragmentTracker& tracker : trackers_) {
+            if (!tracker.active) {
+                return true;
             }
         }
-        return true;
+        return false;
     }
 
     void destroy() {
         for (int i = 0; i < MAX_CONCURRENT_REASSEMBLIES; ++i) {
-            delete[] trackers_[i].buffer;
-            trackers_[i].buffer = nullptr;
             trackers_[i].reset();
         }
     }
@@ -162,7 +170,7 @@ public:
 
     /**
      * Process a received fragment. Returns pointer to completed message buffer
-     * and sets out_size, or nullptr if not yet complete.
+     * and sets out_size, or nullptr if not yet complete. The buffer lives until the next call.
      */
     const uint8_t* on_fragment_received(
         uint16_t message_id, uint8_t fragment_index, uint8_t fragment_count,
@@ -171,18 +179,21 @@ public:
     ) {
         NETUDP_ZONE("frag::reassemble");
         if (fragment_count == 0 || fragment_index >= fragment_count ||
-            fragment_len > max_fragment_payload) {
+            fragment_len <= 0 || fragment_len > max_fragment_payload) {
+            return nullptr;
+        }
+        /* A short one before the last would leave a hole in the message */
+        if (fragment_index + 1 < fragment_count && fragment_len != max_fragment_payload) {
             return nullptr;
         }
 
         /* Find or create tracker for this message_id */
         FragmentTracker* tracker = find_tracker(message_id);
         if (tracker == nullptr) {
-            tracker = allocate_tracker(message_id, fragment_count, time);
+            tracker = allocate_tracker(message_id, fragment_count, fragment_count * max_fragment_payload, time);
             if (tracker == nullptr) {
-                NLOG_WARN("[netudp] frag: all %d reassembly slots in use — dropping fragment (msg_id=%u)",
-                          MAX_CONCURRENT_REASSEMBLIES, (unsigned)message_id);
-                return nullptr; /* No free slots */
+                NLOG_WARN("[netudp] frag: no slot or no memory — dropping fragment (msg_id=%u)", (unsigned)message_id);
+                return nullptr;
             }
         }
 
@@ -229,6 +240,9 @@ public:
     int cleanup_timeout(double now) {
         NETUDP_ZONE("frag::cleanup");
         int cleaned = 0;
+        if (reliable_) {
+            return 0;
+        }
         for (int i = 0; i < MAX_CONCURRENT_REASSEMBLIES; ++i) {
             if (trackers_[i].active && (now - trackers_[i].first_recv_time) > FRAGMENT_TIMEOUT_SEC) {
                 NLOG_DEBUG("[netudp] frag: timeout cleanup (msg_id=%u, age=%.1fs)",
@@ -253,23 +267,39 @@ private:
         return nullptr;
     }
 
-    FragmentTracker* allocate_tracker(uint16_t message_id, uint8_t fragment_count, double time) {
+    FragmentTracker* allocate_tracker(uint16_t message_id, uint8_t fragment_count, int bytes, double time) {
         NETUDP_ZONE("frag::alloc_tracker");
-        for (int i = 0; i < MAX_CONCURRENT_REASSEMBLIES; ++i) {
-            if (!trackers_[i].active) {
-                trackers_[i].reset();
-                trackers_[i].message_id = message_id;
-                trackers_[i].total_fragments = fragment_count;
-                trackers_[i].first_recv_time = time;
-                trackers_[i].active = true;
-                return &trackers_[i];
+        FragmentTracker* slot = &trackers_[0];
+        for (FragmentTracker& tracker : trackers_) {
+            if (!tracker.active) {
+                slot = &tracker;
+                break;
+            }
+            if (tracker.first_recv_time < slot->first_recv_time) {
+                slot = &tracker;
             }
         }
-        return nullptr;
+        if (slot->active && reliable_) {
+            return nullptr;
+        }
+        /* All in use: the oldest unreliable message most likely lost a fragment, it makes room */
+        slot->reset();
+        slot->buffer_capacity = (bytes < max_message_size_) ? bytes : max_message_size_;
+        slot->buffer = new (std::nothrow) uint8_t[static_cast<size_t>(slot->buffer_capacity)];
+        if (slot->buffer == nullptr) {
+            slot->buffer_capacity = 0;
+            return nullptr;
+        }
+        slot->message_id = message_id;
+        slot->total_fragments = fragment_count;
+        slot->first_recv_time = time;
+        slot->active = true;
+        return slot;
     }
 
     FragmentTracker trackers_[MAX_CONCURRENT_REASSEMBLIES] = {};
     int max_message_size_ = DEFAULT_MAX_MESSAGE_SIZE;
+    bool reliable_ = false;
 };
 
 } // namespace netudp

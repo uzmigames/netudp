@@ -350,7 +350,7 @@ static void connection_worker_fn(netudp_server* server, int worker_id) {
             if (!conn.has_work() && !needs_keepalive) {
                 if (time >= conn.next_slow_tick) {
                     conn.next_slow_tick = time + 0.1;
-                    if (conn.cdata != nullptr) { conn.frag().cleanup_timeout(time); }
+                    conn.cleanup_fragments(time);
                     conn.congestion.evaluate();
                 }
                 continue;
@@ -370,7 +370,7 @@ static void connection_worker_fn(netudp_server* server, int worker_id) {
                 conn.stats.ping_ms = conn.rtt.ping_ms();
                 conn.stats.send_rate_bytes_per_sec = conn.congestion.send_rate();
                 conn.stats.max_send_rate_bytes_per_sec = conn.congestion.max_send_rate();
-                if (conn.cdata != nullptr) { conn.frag().cleanup_timeout(time); }
+                conn.cleanup_fragments(time);
                 conn.congestion.evaluate();
             }
         }
@@ -1046,7 +1046,7 @@ void netudp_server_update(netudp_server_t* server, double time) {
                     conn.stats.ping_ms = conn.rtt.ping_ms();
                     conn.stats.send_rate_bytes_per_sec = conn.congestion.send_rate();
                     conn.stats.max_send_rate_bytes_per_sec = conn.congestion.max_send_rate();
-                    if (conn.cdata != nullptr) { conn.frag().cleanup_timeout(time); }
+                    conn.cleanup_fragments(time);
                     conn.congestion.evaluate();
                 }
                 continue;
@@ -1067,7 +1067,7 @@ void netudp_server_update(netudp_server_t* server, double time) {
                 conn.stats.ping_ms = conn.rtt.ping_ms();
                 conn.stats.send_rate_bytes_per_sec = conn.congestion.send_rate();
                 conn.stats.max_send_rate_bytes_per_sec = conn.congestion.max_send_rate();
-                if (conn.cdata != nullptr) { conn.frag().cleanup_timeout(time); }
+                conn.cleanup_fragments(time);
                 conn.congestion.evaluate();
             }
         }
@@ -1223,11 +1223,11 @@ int netudp_server_receive(netudp_server_t* server, int client_index,
         /* Packet handler dispatch: if first byte matches a registered handler,
          * invoke it directly and skip the normal app-facing message queue.    */
         if (dmsg.size >= 1) {
-            uint8_t ptype = dmsg.data[0];
+            uint8_t ptype = dmsg.bytes()[0];
             netudp_packet_handler_fn handler = server->packet_handlers[ptype];
             if (handler != nullptr) {
                 handler(server->packet_handler_ctx[ptype],
-                        client_index, dmsg.data, dmsg.size, dmsg.channel);
+                        client_index, dmsg.bytes(), dmsg.size, dmsg.channel);
                 continue; /* consumed — do not expose to app */
             }
         }
@@ -1242,7 +1242,7 @@ int netudp_server_receive(netudp_server_t* server, int client_index,
             std::free(msg);
             break;
         }
-        std::memcpy(msg->data, dmsg.data, static_cast<size_t>(dmsg.size));
+        std::memcpy(msg->data, dmsg.bytes(), static_cast<size_t>(dmsg.size));
         msg->size = dmsg.size;
         msg->channel = dmsg.channel;
         msg->client_index = client_index;

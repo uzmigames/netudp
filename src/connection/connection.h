@@ -36,9 +36,7 @@ namespace netudp {
 static constexpr int MAX_CHANNELS_PER_CONNECTION = 4;
 
 /** Delivered message waiting for app to pick up via netudp_server_receive. */
-struct DeliveredMessage {
-    uint8_t  data[NETUDP_MTU];
-    int      size = 0;
+struct DeliveredMessage : MessageBytes {
     int      channel = 0;
     uint16_t sequence = 0;
     bool     valid = false;
@@ -52,7 +50,7 @@ struct DeliveredMessage {
 struct ConnectionData {
     Channel channels[MAX_CHANNELS_PER_CONNECTION];
     ReliableChannelState reliable_state[MAX_CHANNELS_PER_CONNECTION];
-    FragmentReassembler fragment_reassembler;
+    FragmentReassembler fragment_reassemblers[MAX_CHANNELS_PER_CONNECTION];
     FixedRingBuffer<DeliveredMessage, 256> delivered_messages;
 };
 
@@ -78,9 +76,6 @@ struct alignas(64) Connection {
 
     /* Heavy data — null for idle slots, heap-allocated for active connections */
     ConnectionData* cdata = nullptr;
-
-    /* Fragment send id (lightweight, stays here) */
-    uint16_t fragment_send_id = 0;
 
     /* Bandwidth control */
     BandwidthBucket bandwidth;
@@ -120,7 +115,15 @@ struct alignas(64) Connection {
     Channel& ch(int i)                   { return cdata->channels[i]; }
     const Channel& ch(int i) const       { return cdata->channels[i]; }
     ReliableChannelState& rs(int i)      { return cdata->reliable_state[i]; }
-    FragmentReassembler& frag()          { return cdata->fragment_reassembler; }
+    FragmentReassembler& frag(int i)     { return cdata->fragment_reassemblers[i]; }
+
+    /** Forget the unreliable messages that wait for fragments for too long. */
+    void cleanup_fragments(double now) {
+        for (int i = 0; cdata != nullptr && i < num_channels; ++i) {
+            stats.fragments_timed_out += static_cast<uint32_t>(frag(i).cleanup_timeout(now));
+        }
+    }
+
     FixedRingBuffer<DeliveredMessage, 256>& delivered() { return cdata->delivered_messages; }
 
     /** Something to send now or to send again later. */
@@ -145,10 +148,11 @@ struct alignas(64) Connection {
         for (int i = 0; i < num_channels; ++i) {
             cdata->channels[i].init(i, channel_configs[i]);
             cdata->reliable_state[i].reset();
+            cdata->fragment_reassemblers[i].init(channel_message_limit(channel_configs[i]),
+                                                 is_reliable_channel(channel_configs[i].type));
         }
         packet_tracker.reset();
         rtt.reset();
-        cdata->fragment_reassembler.init(NETUDP_MAX_MESSAGE_SIZE);
         bandwidth.init(time);
         congestion.init();
         reset_sending();
@@ -174,7 +178,6 @@ struct alignas(64) Connection {
 
         /* Free heavy data if allocated */
         if (cdata != nullptr) {
-            cdata->fragment_reassembler.destroy();
             delete cdata;
             cdata = nullptr;
         }
@@ -198,7 +201,6 @@ struct alignas(64) Connection {
         last_keepalive_time = 0.0;
         timeout_seconds = 10;
         num_channels = 0;
-        fragment_send_id = 0;
     }
 };
 
