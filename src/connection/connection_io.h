@@ -118,11 +118,11 @@ void send_pending_messages(Connection& conn, uint64_t protocol_id, int slot, dou
                 if (msg->frag_count > 0) {
                     pos += wire::write_fragment_frame(payload + pos, NETUDP_MTU - pos, static_cast<uint8_t>(ch),
                                                       msg->sequence, msg->frag_index, msg->frag_count,
-                                                      msg->data, msg->data_len);
+                                                      msg->data.get(), msg->data_len);
                     conn.stats.fragments_retransmitted++;
                 } else {
                     pos += wire::write_reliable_frame(payload + pos, NETUDP_MTU - pos, static_cast<uint8_t>(ch),
-                                                      msg->sequence, msg->data, msg->data_len);
+                                                      msg->sequence, msg->data.get(), msg->data_len);
                 }
                 frames++;
                 msg->packet_sequence = conn.packet_tracker.send_sequence();
@@ -148,7 +148,7 @@ void send_pending_messages(Connection& conn, uint64_t protocol_id, int slot, dou
         if (8 + overhead + msg.size > static_cast<int>(NETUDP_MTU)) {
             int index = msg.next_fragment;
             int count = calc_fragment_count(msg.size, FRAGMENT_PAYLOAD);
-            const uint8_t* data = msg.bytes() + index * FRAGMENT_PAYLOAD;
+            const uint8_t* data = msg.data.get() + index * FRAGMENT_PAYLOAD;
             int len = (std::min)(msg.size - index * FRAGMENT_PAYLOAD, FRAGMENT_PAYLOAD);
             if (!make_room(6 + len)) {
                 return;
@@ -157,8 +157,10 @@ void send_pending_messages(Connection& conn, uint64_t protocol_id, int slot, dou
             if (is_reliable_channel(type)) {
                 ReliableChannelState& rs = conn.rs(ch);
                 number = rs.send_seq;
-                rs.record_send(data, len, conn.packet_tracker.send_sequence(), now,
-                               static_cast<uint8_t>(index), static_cast<uint8_t>(count));
+                if (!rs.record_send(data, len, conn.packet_tracker.send_sequence(), now,
+                                    static_cast<uint8_t>(index), static_cast<uint8_t>(count))) {
+                    break; /* no memory: it stays in the queue */
+                }
                 conn.reliable_in_flight = true;
                 if (rs.window_full()) {
                     blocked |= static_cast<uint8_t>(1U << ch);
@@ -184,19 +186,21 @@ void send_pending_messages(Connection& conn, uint64_t protocol_id, int slot, dou
         uint8_t* frame = payload + pos;
         int room = NETUDP_MTU - pos;
         if (type == NETUDP_CHANNEL_UNRELIABLE) {
-            pos += wire::write_unreliable_frame(frame, room, static_cast<uint8_t>(ch), msg.data, msg.size);
+            pos += wire::write_unreliable_frame(frame, room, static_cast<uint8_t>(ch), msg.data.get(), msg.size);
         } else {
             uint16_t seq = msg.sequence;
             if (is_reliable_channel(type)) {
                 ReliableChannelState& rs = conn.rs(ch);
                 seq = rs.send_seq;
-                rs.record_send(msg.data, msg.size, conn.packet_tracker.send_sequence(), now);
+                if (!rs.record_send(msg.data.get(), msg.size, conn.packet_tracker.send_sequence(), now)) {
+                    break; /* no memory: it stays in the queue */
+                }
                 conn.reliable_in_flight = true;
                 if (rs.window_full()) {
                     blocked |= static_cast<uint8_t>(1U << ch);
                 }
             }
-            pos += wire::write_reliable_frame(frame, room, static_cast<uint8_t>(ch), seq, msg.data, msg.size);
+            pos += wire::write_reliable_frame(frame, room, static_cast<uint8_t>(ch), seq, msg.data.get(), msg.size);
         }
         frames++;
         conn.ch(ch).dequeue_send(nullptr);
@@ -209,14 +213,14 @@ void send_pending_messages(Connection& conn, uint64_t protocol_id, int slot, dou
 
 inline void deliver_message(Connection& conn, int channel, uint16_t sequence, const uint8_t* data, int len) {
     DeliveredMessage msg;
-    if (!msg.store(data, len)) {
+    if (!msg.store(data, len, &conn.messages)) {
         NLOG_ERROR("[netudp] deliver: no memory for a message of %d bytes", len);
         return;
     }
     msg.channel = channel;
     msg.sequence = sequence;
     msg.valid = true;
-    if (conn.delivered().push_back(msg)) {
+    if (conn.delivered().push_back(std::move(msg))) {
         conn.stats.messages_received++;
     }
 }
@@ -239,6 +243,10 @@ inline void receive_fragment(Connection& conn, int ch, uint16_t message_id, uint
 
 /** Hand over the ordered messages that wait for room in the delivered queue. */
 inline void deliver_ordered_messages(Connection& conn) {
+    /* One free place is enough for all: each message gives its own back after its copy */
+    if (!conn.messages.ready()) {
+        return;
+    }
     for (int ch = 0; ch < conn.num_channels; ++ch) {
         if (conn.ch(ch).type() == NETUDP_CHANNEL_RELIABLE_ORDERED) {
             conn.rs(ch).deliver_ordered(
@@ -279,7 +287,7 @@ inline bool receive_numbered_message(Connection& conn, int ch, uint16_t seq, con
     }
     conn.ack_owed = true;
     if (type == NETUDP_CHANNEL_RELIABLE_ORDERED) {
-        if (rs.is_beyond_window(seq)) {
+        if (rs.is_beyond_window(seq) || !conn.messages.ready()) {
             return false;
         }
         if (rs.buffer_received_ordered(seq, data, len, frag_index, frag_count)) {
@@ -291,7 +299,7 @@ inline bool receive_numbered_message(Connection& conn, int ch, uint16_t seq, con
         return true;
     }
     uint16_t message_id = static_cast<uint16_t>(seq - frag_index);
-    if (conn.delivered().full() || (frag_count > 0 && !conn.frag(ch).has_room(message_id))) {
+    if (conn.delivered().full() || !conn.messages.ready() || (frag_count > 0 && !conn.frag(ch).has_room(message_id))) {
         return false;
     }
     rs.mark_received_unordered(seq);

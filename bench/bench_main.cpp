@@ -24,6 +24,7 @@ void register_latency_bench(BenchRegistry& reg);
 void register_simd_bench(BenchRegistry& reg);
 void register_scalability_bench(BenchRegistry& reg);
 void register_memory_bench(BenchRegistry& reg);
+void register_crowd_bench(BenchRegistry& reg);
 void register_coalescing_bench(BenchRegistry& reg);
 void register_throughput_bench(BenchRegistry& reg);
 void register_crypto_bench(BenchRegistry& reg);
@@ -231,6 +232,7 @@ int main(int argc, char** argv) {
     register_simd_bench(reg);
     register_scalability_bench(reg);
     register_memory_bench(reg);
+    register_crowd_bench(reg);
     register_coalescing_bench(reg);
     register_throughput_bench(reg);
     register_crypto_bench(reg);

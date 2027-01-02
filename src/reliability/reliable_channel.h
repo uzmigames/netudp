@@ -10,13 +10,13 @@
  */
 
 #include "packet_tracker.h"
-#include "../core/ring_buffer.h"
+#include "../channel/message_store.h"
 #include "../core/log.h"
 #include "../profiling/profiler.h"
 #include <algorithm>
 #include <climits>
 #include <cstdint>
-#include <cstring>
+#include <utility>
 
 namespace netudp {
 
@@ -25,7 +25,7 @@ struct SentMessage {
     uint16_t packet_sequence = 0;  /* Which packet carried this message */
     double   send_time = 0.0;
     int      retry_count = 0;
-    uint8_t  data[1200] = {};
+    MessagePlace data;             /* Given back when the peer confirms it */
     int      data_len = 0;
     uint8_t  frag_index = 0;
     uint8_t  frag_count = 0;       /* 0 = whole message, else this is one fragment of it */
@@ -35,7 +35,7 @@ struct SentMessage {
 
 struct ReceivedMessage {
     uint16_t sequence = 0;
-    uint8_t  data[1200] = {};
+    MessagePlace data;
     int      data_len = 0;
     uint8_t  frag_index = 0;
     uint8_t  frag_count = 0;
@@ -56,11 +56,15 @@ public:
     /** No room for another message until the oldest one is confirmed. */
     bool window_full() const { return in_flight() >= RELIABLE_BUFFER_SIZE; }
 
-    /** Record a sent reliable message. */
+    /** Record a sent reliable message. False when the window is full or there is no memory. */
     bool record_send(const uint8_t* data, int len, uint16_t packet_seq, double time,
                      uint8_t frag_index = 0, uint8_t frag_count = 0) {
         NETUDP_ZONE("rel::record_send");
-        if (len <= 0 || len > 1200 || window_full()) {
+        if (len <= 0 || len > NETUDP_MTU || window_full()) {
+            return false;
+        }
+        MessagePlace copy = copy_message(places_, data, len);
+        if (copy == nullptr) {
             return false;
         }
 
@@ -70,7 +74,7 @@ public:
         msg.packet_sequence = packet_seq;
         msg.send_time = time;
         msg.retry_count = 0;
-        std::memcpy(msg.data, data, static_cast<size_t>(len));
+        msg.data = std::move(copy);
         msg.data_len = len;
         msg.frag_index = frag_index;
         msg.frag_count = frag_count;
@@ -87,6 +91,7 @@ public:
         int idx = msg_seq % RELIABLE_BUFFER_SIZE;
         if (sent_buffer_[idx].valid && sent_buffer_[idx].sequence == msg_seq) {
             sent_buffer_[idx].acked = true;
+            sent_buffer_[idx].data.reset();
         }
 
         /* Advance oldest_unacked */
@@ -152,7 +157,7 @@ public:
         return static_cast<int16_t>(msg_seq - recv_seq) >= RELIABLE_BUFFER_SIZE;
     }
 
-    /** Buffer a received reliable ordered message. Returns true if new (not duplicate). */
+    /** Buffer a received reliable ordered message. Returns true if new (not duplicate) and there is memory. */
     bool buffer_received_ordered(uint16_t msg_seq, const uint8_t* data, int len,
                                  uint8_t frag_index = 0, uint8_t frag_count = 0) {
         NETUDP_ZONE("rel::buffer_recv");
@@ -168,11 +173,16 @@ public:
         if (recv_buffer_[idx].valid && recv_buffer_[idx].sequence == msg_seq) {
             return false; /* Duplicate */
         }
+        len = (std::min)(len, static_cast<int>(NETUDP_MTU));
+        MessagePlace copy = copy_message(places_, data, len);
+        if (copy == nullptr) {
+            return false;
+        }
 
         ReceivedMessage& rmsg = recv_buffer_[idx];
         rmsg.sequence = msg_seq;
-        std::memcpy(rmsg.data, data, static_cast<size_t>((std::min)(len, 1200)));
-        rmsg.data_len = (std::min)(len, 1200);
+        rmsg.data = std::move(copy);
+        rmsg.data_len = len;
         rmsg.frag_index = frag_index;
         rmsg.frag_count = frag_count;
         rmsg.valid = true;
@@ -196,8 +206,9 @@ public:
             if (!recv_buffer_[idx].valid || recv_buffer_[idx].sequence != recv_seq) {
                 break;
             }
-            callback(recv_buffer_[idx].data, recv_buffer_[idx].data_len, recv_seq);
+            callback(recv_buffer_[idx].data.get(), recv_buffer_[idx].data_len, recv_seq);
             recv_buffer_[idx].valid = false;
+            recv_buffer_[idx].data.reset();
             recv_seq++;
             delivered++;
         }
@@ -226,7 +237,9 @@ public:
         }
     }
 
-    void reset() {
+    /** @param places  Where the bytes of the messages go, the heap when null. It must outlive this. */
+    void reset(MessageStore* places = nullptr) {
+        places_ = places;
         send_seq = 0;
         recv_seq = 0;
         oldest_unacked = 0;
@@ -236,6 +249,7 @@ public:
     }
 
 private:
+    MessageStore* places_ = nullptr;
     SentMessage sent_buffer_[RELIABLE_BUFFER_SIZE] = {};
     ReceivedMessage recv_buffer_[RELIABLE_BUFFER_SIZE] = {};
     uint64_t recv_bits_ = 0; /* unordered: bit N = received (recv_seq - 1 - N) */

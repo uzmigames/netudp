@@ -1168,11 +1168,11 @@ int netudp_server_receive(netudp_server_t* server, int client_index,
         /* Packet handler dispatch: if first byte matches a registered handler,
          * invoke it directly and skip the normal app-facing message queue.    */
         if (dmsg.size >= 1) {
-            uint8_t ptype = dmsg.bytes()[0];
+            uint8_t ptype = dmsg.data.get()[0];
             netudp_packet_handler_fn handler = server->packet_handlers[ptype];
             if (handler != nullptr) {
                 handler(server->packet_handler_ctx[ptype],
-                        client_index, dmsg.bytes(), dmsg.size, dmsg.channel);
+                        client_index, dmsg.data.get(), dmsg.size, dmsg.channel);
                 if (!conn.active) {
                     return count; /* the handler put the client out */
                 }
@@ -1190,7 +1190,7 @@ int netudp_server_receive(netudp_server_t* server, int client_index,
             std::free(msg);
             break;
         }
-        std::memcpy(msg->data, dmsg.bytes(), static_cast<size_t>(dmsg.size));
+        std::memcpy(msg->data, dmsg.data.get(), static_cast<size_t>(dmsg.size));
         msg->size = dmsg.size;
         msg->channel = dmsg.channel;
         msg->client_index = client_index;

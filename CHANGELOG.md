@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 - **Encryption is on by default**: `NETUDP_CRYPTO_AUTO` is now 0, so a zero config is encrypted, and `NETUDP_CRYPTO_NONE` is 4. **Breaking**: code that wrote the numbers 0 or 4 must use the names.
 - **Connection request and accepted answer are longer** (**breaking on the wire**): the request ends with 8 random bytes of the client (1086 bytes in all), and the accepted answer has 24 random bytes of the server after its prefix.
+- **A player who joins is cheap**: every join took and cleared about 2.2 MB, because each place of each queue held 1200 bytes. The bytes of the messages are now taken in blocks of 16 when they are needed and used again by the same connection: about 93 KB for a quiet player, and 100 joins in one update take 5-15 ms, not 47-206 ms. The queues are as long as before, so a connection with all queues full still holds about 2.2 MB, until it leaves. Without memory a reliable message waits and is not confirmed to the sender. `netudp_bench --bench crowd` measures it.
 
 ### Fixed
 - **A port in use is refused**: `SO_REUSEADDR` let a second program bind the same port and take its packets. It is gone; Windows gets `SO_EXCLUSIVEADDRUSE`.

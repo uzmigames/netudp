@@ -388,7 +388,7 @@ int netudp_client_receive(netudp_client_t* client,
             std::free(msg);
             break;
         }
-        std::memcpy(msg->data, dmsg.bytes(), static_cast<size_t>(dmsg.size));
+        std::memcpy(msg->data, dmsg.data.get(), static_cast<size_t>(dmsg.size));
         msg->size = dmsg.size;
         msg->channel = dmsg.channel;
         msg->client_index = client->client_index;

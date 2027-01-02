@@ -9,7 +9,7 @@
  *
  * Design: heavy per-connection buffers (channels, reliable_state,
  * fragment_reassembler, delivered_messages) are heap-allocated only when a
- * client actually connects (init_subsystems). Idle slots stay < 3 KB each,
+ * client actually connects (init_subsystems). Idle slots stay < 6 KB each,
  * allowing 1024 slots to fit well within 100 MB.
  */
 
@@ -43,9 +43,8 @@ struct DeliveredMessage : MessageBytes {
 };
 
 /**
- * Heavy per-connection state — heap-allocated on connect, freed on disconnect.
- * Keeping this off the slot array means idle slots cost ~3 KB each instead of
- * ~2.1 MB each.
+ * Per-connection state that idle slots do not need — heap-allocated on connect, freed on disconnect.
+ * About 75 KB; the bytes of the messages are in Connection::messages.
  */
 struct ConnectionData {
     Channel channels[MAX_CHANNELS_PER_CONNECTION];
@@ -75,6 +74,10 @@ struct alignas(64) Connection {
 
     /* Channel count (set in init_subsystems) */
     int num_channels = 0;
+
+    /* Bytes of the messages of cdata. Here because a message that the application
+     * still holds may be given back after its handler put the client out. */
+    MessageStore messages;
 
     /* Heavy data — null for idle slots, heap-allocated for active connections */
     ConnectionData* cdata = nullptr;
@@ -147,10 +150,12 @@ struct alignas(64) Connection {
             return; /* Out of memory — connection will be non-functional */
         }
 
+        messages.ready(); /* the first places come with the join, not in a later step */
+
         num_channels = (n_channels > MAX_CHANNELS_PER_CONNECTION) ? MAX_CHANNELS_PER_CONNECTION : n_channels;
         for (int i = 0; i < num_channels; ++i) {
-            cdata->channels[i].init(i, channel_configs[i]);
-            cdata->reliable_state[i].reset();
+            cdata->channels[i].init(i, channel_configs[i], &messages);
+            cdata->reliable_state[i].reset(&messages);
             cdata->fragment_reassemblers[i].init(channel_message_limit(channel_configs[i]),
                                                  is_reliable_channel(channel_configs[i].type));
         }
@@ -184,6 +189,7 @@ struct alignas(64) Connection {
             delete cdata;
             cdata = nullptr;
         }
+        messages.release();
 
         congestion.reset();
         reset_sending();

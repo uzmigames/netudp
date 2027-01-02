@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 namespace netudp {
 
@@ -30,12 +31,21 @@ public:
         return true;
     }
 
+    bool push_back(T&& item) {
+        if (size_ == N) {
+            return false;
+        }
+        data_[(head_ + size_) & MASK] = std::move(item);
+        ++size_;
+        return true;
+    }
+
     bool pop_front(T* out) {
         if (size_ == 0) {
             return false;
         }
         if (out != nullptr) {
-            *out = data_[head_];
+            *out = std::move(data_[head_]);
         }
         data_[head_] = T{};
         head_ = (head_ + 1) & MASK;

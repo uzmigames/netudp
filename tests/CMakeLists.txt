@@ -17,6 +17,7 @@ add_executable(netudp_tests
     test_init.cpp
     test_simd.cpp
     test_containers.cpp
+    test_message_store.cpp
     test_address.cpp
     test_socket.cpp
     test_echo_integration.cpp

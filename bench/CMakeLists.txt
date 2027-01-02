@@ -5,6 +5,7 @@ add_executable(netudp_bench
     bench_simd_compare.cpp
     bench_scalability.cpp
     bench_memory.cpp
+    bench_crowd.cpp
     bench_coalescing.cpp
     bench_throughput.cpp
     bench_crypto.cpp

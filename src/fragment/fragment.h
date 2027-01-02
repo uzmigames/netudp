@@ -79,7 +79,7 @@ struct FragmentTracker {
     /* Reassembly buffer — allocated with the first fragment, freed with the message */
     uint8_t* buffer = nullptr;
     int      buffer_capacity = 0;
-    int      fragment_sizes[MAX_FRAGMENT_COUNT] = {}; /* Size of each received fragment */
+    int      received_bytes = 0;
 
     bool is_complete() const {
         return received_count == total_fragments;
@@ -106,15 +106,6 @@ struct FragmentTracker {
         return -1;
     }
 
-    /** Get the total reassembled message size. */
-    int total_message_size() const {
-        int total = 0;
-        for (int i = 0; i < total_fragments; ++i) {
-            total += fragment_sizes[i];
-        }
-        return total;
-    }
-
     void reset() {
         message_id = 0;
         total_fragments = 0;
@@ -123,7 +114,7 @@ struct FragmentTracker {
         first_recv_time = 0.0;
         last_recv_time = 0.0;
         active = false;
-        std::memset(fragment_sizes, 0, sizeof(fragment_sizes));
+        received_bytes = 0;
         delete[] buffer;
         buffer = nullptr;
         buffer_capacity = 0;
@@ -217,7 +208,7 @@ public:
         }
 
         std::memcpy(tracker->buffer + offset, fragment_data, static_cast<size_t>(fragment_len));
-        tracker->fragment_sizes[fragment_index] = fragment_len;
+        tracker->received_bytes += fragment_len;
         tracker->mark_fragment(fragment_index);
         tracker->last_recv_time = time;
 
@@ -225,7 +216,7 @@ public:
                    (unsigned)tracker->received_count, (unsigned)tracker->total_fragments, (unsigned)message_id);
 
         if (tracker->is_complete()) {
-            *out_size = tracker->total_message_size();
+            *out_size = tracker->received_bytes;
             const uint8_t* result = tracker->buffer;
             NLOG_DEBUG("[netudp] frag: reassembly complete (msg_id=%u, size=%d)", (unsigned)message_id, *out_size);
             /* Reset tracker after delivering (caller must copy data before next call) */

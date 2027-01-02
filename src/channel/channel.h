@@ -10,6 +10,7 @@
  */
 
 #include <netudp/netudp_types.h>
+#include "message_store.h"
 #include "../core/ring_buffer.h"
 #include "../core/log.h"
 #include "../profiling/profiler.h"
@@ -17,31 +18,22 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <memory>
-#include <new>
+#include <utility>
 
 namespace netudp {
 
-/** Bytes of a message: in place up to NETUDP_MTU, on the heap above it. */
+/** Bytes of a message. */
 struct MessageBytes {
-    uint8_t data[NETUDP_MTU];
-    int     size = 0;
-    std::shared_ptr<uint8_t> large;
+    MessagePlace data;
+    int          size = 0;
 
-    const uint8_t* bytes() const { return large ? large.get() : data; }
-
-    /** Copy the bytes of a message. False when there is no memory. */
-    bool store(const uint8_t* source, int len) {
-        uint8_t* target = data;
-        large.reset();
-        if (len > NETUDP_MTU) {
-            target = new (std::nothrow) uint8_t[static_cast<size_t>(len)];
-            if (target == nullptr) {
-                return false;
-            }
-            large.reset(target, std::default_delete<uint8_t[]>());
+    /** Copy the bytes of a message. False when there is no memory: then it stays as it was. */
+    bool store(const uint8_t* source, int len, MessageStore* places) {
+        MessagePlace copy = copy_message(places, source, len);
+        if (copy == nullptr) {
+            return false;
         }
-        std::memcpy(target, source, static_cast<size_t>(len));
+        data = std::move(copy);
         size = len;
         return true;
     }
@@ -75,7 +67,9 @@ struct ChannelStats {
 
 class alignas(64) Channel {
 public:
-    void init(int index, const netudp_channel_config_t& config) {
+    /** @param places  Where the bytes of the messages go, the heap when null. It must outlive the channel. */
+    void init(int index, const netudp_channel_config_t& config, MessageStore* places = nullptr) {
+        places_ = places;
         index_ = index;
         config_ = config;
         send_seq_ = 0;
@@ -116,7 +110,7 @@ private:
                 if (existing.entity_id == eid && (existing.flags & NETUDP_SEND_STATE) != 0 &&
                     existing.next_fragment == 0) {
                     /* Overwrite in-place — latest wins */
-                    if (!existing.store(data, size)) {
+                    if (!existing.store(data, size, places_)) {
                         return false;
                     }
                     existing.flags = flags;
@@ -135,7 +129,7 @@ private:
         }
 
         QueuedMessage msg;
-        if (!msg.store(data, size)) {
+        if (!msg.store(data, size, places_)) {
             NLOG_ERROR("[netudp] chan::queue_send: no memory for %d bytes", size);
             return false;
         }
@@ -149,7 +143,7 @@ private:
             nagle_ready_ = true;
         }
 
-        send_queue_.push_back(msg);
+        send_queue_.push_back(std::move(msg));
         stats_.messages_sent++;
         stats_.bytes_sent += static_cast<uint32_t>(size);
         return true;
@@ -237,6 +231,7 @@ public:
     void increment_recv_seq() { recv_seq_++; }
 
 private:
+    MessageStore* places_ = nullptr;
     int index_ = 0;
     netudp_channel_config_t config_ = {};
     uint16_t send_seq_ = 0;
